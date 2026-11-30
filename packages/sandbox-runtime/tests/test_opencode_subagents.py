@@ -1,30 +1,23 @@
-import json
-from unittest.mock import AsyncMock, MagicMock, patch
+import asyncio
+from unittest.mock import MagicMock
 
 import pytest
 
-from tests.runtime_helpers import make_opencode_server
+from sandbox_runtime.opencode_server import OpenCodeServer
+from sandbox_runtime.runtime_config import OpenCodeConfig
 
 
-async def opencode_config_for(provider: str, model: str, tmp_path) -> dict:
-    session_config = json.dumps({"provider": provider, "model": model})
-    server = make_opencode_server({"SESSION_CONFIG": session_config}, workspace_path=tmp_path)
-    with (
-        patch.object(server, "_setup_managed_oauth"),
-        patch.object(server, "_prepare_opencode_filesystem", return_value=set()),
-        patch.object(server, "_wait_for_health", new_callable=AsyncMock),
-        patch(
-            "sandbox_runtime.opencode_server.asyncio.create_subprocess_exec",
-            new_callable=AsyncMock,
-            return_value=MagicMock(stdout=None),
-        ) as spawn,
-        patch(
-            "sandbox_runtime.opencode_server.asyncio.create_task",
-            side_effect=lambda coro: coro.close(),
-        ),
-    ):
-        await server.start((), tmp_path)
-    return json.loads(spawn.call_args.kwargs["env"]["OPENCODE_CONFIG_CONTENT"])
+def opencode_config_for(provider: str, model: str, tmp_path) -> dict:
+    config = OpenCodeConfig(
+        provider=provider,
+        model=model,
+        mcp_servers=(),
+        has_repository=True,
+        workspace_path=tmp_path,
+        session_id="sess-1",
+    )
+    server = OpenCodeServer(config, asyncio.Event(), MagicMock(), MagicMock(), environ={})
+    return server.build_config({})
 
 
 @pytest.mark.parametrize(
@@ -35,8 +28,8 @@ async def opencode_config_for(provider: str, model: str, tmp_path) -> dict:
         ("xai", "grok-4.7", "xai/grok-4.7"),
     ],
 )
-async def test_mid_subagent_runs_on_the_providers_mid_tier(provider, model, expected, tmp_path):
-    config = await opencode_config_for(provider, model, tmp_path)
+def test_mid_subagent_runs_on_the_providers_mid_tier(provider, model, expected, tmp_path):
+    config = opencode_config_for(provider, model, tmp_path)
 
-    assert config["agent"]["mid"]["mode"] == "subagent"
-    assert config["agent"]["mid"]["model"] == expected
+    assert config["agents"]["mid"]["mode"] == "subagent"
+    assert config["agents"]["mid"]["model"] == expected
