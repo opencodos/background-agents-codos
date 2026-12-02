@@ -35,6 +35,7 @@ import { personalAccessTokenRoutes } from "./personal-access-tokens";
 import { memoryRoutes } from "./memories";
 import { modelPreferencesRoutes } from "./model-preferences";
 import { modelProviderAccountRoutes } from "./model-provider-accounts";
+import { modelProviderRoutes } from "./model-providers";
 import { providerRuntimeCredentialRoutes } from "./provider-runtime-credentials";
 import { rbacRoutes } from "./rbac";
 import { reposRoutes } from "./repos";
@@ -84,6 +85,8 @@ export const catalog: readonly RouteModule[] = [
 
   // Subscription provider account management and sandbox access broker
   modelProviderAccountRoutes,
+  // Read-only provider connection status
+  modelProviderRoutes,
   // Delivery of stored provider secrets to sandboxes (Anthropic)
   providerRuntimeCredentialRoutes,
 

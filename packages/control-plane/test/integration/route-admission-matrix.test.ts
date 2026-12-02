@@ -1,3 +1,4 @@
+import { TEST_MODELS } from "@open-inspect/shared/models";
 /**
  * Drives every catalog route through the deployed Worker with each credential
  * class it can meet, so each endpoint has one Request/Response observation of
@@ -74,7 +75,7 @@ function automation(id: string, userId: string): AutomationRow {
     event_type: null,
     trigger_config: null,
     trigger_auth_data: null,
-    model: "anthropic/claude-sonnet-4-6",
+    model: TEST_MODELS.default,
     reasoning_effort: null,
     enabled: 1,
     max_concurrent_runs: DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS,

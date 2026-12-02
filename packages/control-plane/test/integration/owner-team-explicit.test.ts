@@ -1,3 +1,4 @@
+import { TEST_MODELS } from "@open-inspect/shared/models";
 import { env } from "cloudflare:test";
 import { beforeEach, expect, it } from "vitest";
 import { DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS } from "@open-inspect/shared/types/automations";
@@ -18,7 +19,7 @@ it("persists explicit team and workspace ownership through the stores", async ()
     title: null,
     repoOwner: null,
     repoName: null,
-    model: "anthropic/claude-haiku-4-5",
+    model: TEST_MODELS.default,
     reasoningEffort: null,
     baseBranch: null,
     status: "created",
@@ -48,7 +49,7 @@ it("persists explicit team and workspace ownership through the stores", async ()
     schedule_once_at: null,
     schedule_tz: "UTC",
     harness: "opencode",
-    model: "anthropic/claude-haiku-4-5",
+    model: TEST_MODELS.default,
     reasoning_effort: null,
     enabled: 0,
     max_concurrent_runs: DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS,

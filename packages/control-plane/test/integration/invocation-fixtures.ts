@@ -1,3 +1,4 @@
+import { TEST_MODELS } from "@open-inspect/shared/models";
 /** Row builders shared by the automation invocation integration suites. */
 
 import { DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS } from "@open-inspect/shared/types/automations";
@@ -19,7 +20,7 @@ export function makeAutomation(overrides?: Partial<AutomationRow>): AutomationRo
     schedule_once_at: null,
     schedule_tz: "UTC",
     harness: "opencode",
-    model: "anthropic/claude-sonnet-4-6",
+    model: TEST_MODELS.default,
     reasoning_effort: null,
     enabled: 1,
     max_concurrent_runs: DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS,

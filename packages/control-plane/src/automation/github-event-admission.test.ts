@@ -1,3 +1,4 @@
+import { TEST_MODELS } from "@open-inspect/shared/models";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { GitHubAutomationEvent } from "@open-inspect/shared/triggers";
 import { DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS } from "@open-inspect/shared/types/automations";
@@ -50,7 +51,7 @@ const automation: AutomationRow = {
   schedule_once_at: null,
   schedule_tz: "UTC",
   harness: "opencode",
-  model: "anthropic/claude-sonnet-4-6",
+  model: TEST_MODELS.default,
   reasoning_effort: null,
   enabled: 1,
   max_concurrent_runs: DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS,

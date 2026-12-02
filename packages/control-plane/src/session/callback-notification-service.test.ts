@@ -1,3 +1,4 @@
+import { TEST_MODELS } from "@open-inspect/shared/models";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { Logger } from "../logger";
 import {
@@ -24,7 +25,7 @@ const LINEAR_CALLBACK_CONTEXT = {
   issueId: "issue-1",
   issueIdentifier: "ENG-1",
   issueUrl: "https://linear.app/acme/issue/ENG-1",
-  model: "anthropic/claude-haiku-4-5",
+  model: TEST_MODELS.default,
 };
 
 const SLACK_CALLBACK_CONTEXT = {
@@ -673,7 +674,7 @@ describe("CallbackNotificationService", () => {
           issueId: " issue-1 ",
           issueIdentifier: "LIN-123",
           issueUrl: "https://linear.app/acme/issue/LIN-123",
-          model: "anthropic/claude-haiku-4-5",
+          model: TEST_MODELS.default,
         }),
         source: "linear",
       });
@@ -786,7 +787,7 @@ describe("CallbackNotificationService", () => {
         issueId: "issue-1",
         issueIdentifier: "ENG-1",
         issueUrl: "https://linear.app/acme/issue/ENG-1",
-        model: "anthropic/claude-haiku-4-5",
+        model: TEST_MODELS.default,
         organizationId: "org-1",
         appUserId: "app-user-1",
         transitionIssueOnStart: true,
@@ -939,7 +940,7 @@ describe("CallbackNotificationService", () => {
       channel: "C123",
       threadTs: "111.222",
       repoFullName: "acme/app",
-      model: "anthropic/claude-haiku-4-5",
+      model: TEST_MODELS.default,
     };
     // `now` is a wall-clock reading taken by the sandbox-event router.
     const NOW = 1_700_000_000_000;
