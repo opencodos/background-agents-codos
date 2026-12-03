@@ -150,7 +150,7 @@ export type AutomationCallbackContext = z.infer<typeof automationCallbackContext
  */
 export const REVIEW_SUPERSEDED_CODE = "review_superseded";
 
-export const githubReviewCallbackContextSchema = z.strictObject({
+export const githubReviewCloseOutContextSchema = z.strictObject({
   source: z.literal("github"),
   owner: nonEmptyStringSchema,
   repo: nonEmptyStringSchema,
@@ -158,7 +158,7 @@ export const githubReviewCallbackContextSchema = z.strictObject({
   headSha: nonEmptyStringSchema,
 });
 
-export type GitHubReviewCallbackContext = z.infer<typeof githubReviewCallbackContextSchema>;
+export type GitHubReviewCloseOutContext = z.infer<typeof githubReviewCloseOutContextSchema>;
 
 export const githubReviewCompletionCallbackPayloadSchema = z.strictObject({
   sessionId: nonEmptyStringSchema,
@@ -166,7 +166,7 @@ export const githubReviewCompletionCallbackPayloadSchema = z.strictObject({
   success: z.boolean(),
   error: z.string().optional(),
   timestamp: z.number().refine(Number.isFinite),
-  context: githubReviewCallbackContextSchema,
+  context: githubReviewCloseOutContextSchema,
 });
 
 export const githubReviewCompletionCallbackSchema =
@@ -190,7 +190,7 @@ export const callbackContextSchema = z.union([
   slackCallbackContextSchema,
   linearCallbackContextSchema,
   automationCallbackContextSchema,
-  githubReviewCallbackContextSchema,
+  githubReviewCloseOutContextSchema,
 ]);
 
 export type CallbackContext = z.infer<typeof callbackContextSchema>;
@@ -436,6 +436,42 @@ export const githubReviewSupersedeResponseSchema = z.object({
 });
 
 export type GitHubReviewSupersedeResponse = z.infer<typeof githubReviewSupersedeResponseSchema>;
+
+/**
+ * Commit status context of a GitHub bot review. The bot writes it `pending` on the pull request's
+ * head when the review starts; the control plane replaces it when the review prompt ends. Fixed,
+ * so branch protection can require it.
+ */
+export const GITHUB_REVIEW_STATUS_CONTEXT = "open-inspect/review";
+
+/**
+ * The callback context the github-bot attaches to a review prompt whose `pending` commit status
+ * it wrote. The control plane accepts it only from the github-bot, for a review session's own
+ * repository, and replaces that status when the prompt ends.
+ */
+export const githubReviewCallbackContextSchema = z.strictObject({
+  source: z.literal("github_review"),
+  repositoryId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  repoOwner: z.string().min(1),
+  repoName: z.string().min(1),
+  /** The head commit the pending status was written on. */
+  headSha: z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/),
+});
+
+export type GitHubReviewCallbackContext = z.infer<typeof githubReviewCallbackContextSchema>;
+
+/** The session page a review's commit status links to. */
+export function githubReviewStatusTargetUrl(webAppUrl: string, sessionId: string): string {
+  return `${webAppUrl.replace(/\/+$/, "")}/session/${encodeURIComponent(sessionId)}`;
+}
+
+/**
+ * Whether a review commit status was written for `sessionId`: its target is that session's page.
+ * Statuses have no compare-and-swap, so a writer uses this to leave a newer review's status alone.
+ */
+export function isGitHubReviewStatusOf(targetUrl: string | null, sessionId: string): boolean {
+  return targetUrl?.endsWith(`/session/${encodeURIComponent(sessionId)}`) ?? false;
+}
 
 /** @deprecated Import SessionListResponse from ./sessions. */
 export type ListSessionsResponse = SessionListResponse;

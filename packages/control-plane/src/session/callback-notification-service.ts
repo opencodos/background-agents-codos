@@ -11,6 +11,8 @@ import { computeHmacHex } from "@open-inspect/shared/auth";
 import {
   automationCallbackContextSchema,
   githubReviewCompletionCallbackPayloadSchema,
+  githubReviewCallbackContextSchema,
+  type GitHubReviewCallbackContext,
   linearCompletionCallbackPayloadSchema,
   linearToolCallCallbackPayloadSchema,
   SLACK_ACTIVITY_REFRESH_KIND,
@@ -49,6 +51,15 @@ export interface CallbackServiceEnv {
 
 export type AutomationRunCompletionHandler = (completion: AutomationRunCompletion) => Promise<void>;
 
+/** Replaces a GitHub bot review's `pending` commit status; never throws. */
+export type GitHubReviewStatusHandler = (params: {
+  sessionId: string;
+  messageId: string;
+  context: GitHubReviewCallbackContext;
+  success: boolean;
+  error?: string;
+}) => Promise<string>;
+
 /**
  * Dependencies injected into CallbackNotificationService.
  */
@@ -60,6 +71,7 @@ export interface CallbackServiceDeps {
   log: Logger;
   getSessionId: () => string;
   completeAutomationRun?: AutomationRunCompletionHandler;
+  completeGitHubReviewStatus?: GitHubReviewStatusHandler;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -131,6 +143,7 @@ export class CallbackNotificationService {
   private readonly getSessionId: () => string;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly completeAutomationRun: AutomationRunCompletionHandler | undefined;
+  private readonly completeGitHubReviewStatus: GitHubReviewStatusHandler | undefined;
   private _lastToolCallCallbackTs = 0;
   /**
    * When Slack's activity indicator was last (re)asserted for this session, by
@@ -150,6 +163,7 @@ export class CallbackNotificationService {
     this.log = deps.log;
     this.getSessionId = deps.getSessionId;
     this.completeAutomationRun = deps.completeAutomationRun;
+    this.completeGitHubReviewStatus = deps.completeGitHubReviewStatus;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
@@ -326,8 +340,9 @@ export class CallbackNotificationService {
 
       const rawContext: unknown = JSON.parse(message.callback_context);
       source =
-        isRecord(rawContext) && rawContext.source === "automation"
-          ? "automation"
+        isRecord(rawContext) &&
+        (rawContext.source === "automation" || rawContext.source === "github_review")
+          ? rawContext.source
           : (message.source ?? null);
 
       const refresh = this.slackActivityRefreshes.get(messageId);
@@ -335,6 +350,31 @@ export class CallbackNotificationService {
         // The message is terminal before this notification is submitted. Wait
         // for the pending refresh attempt, bounded by its overall deadline.
         await Promise.allSettled([refresh]);
+      }
+
+      // A GitHub bot review's callback is its commit status, written here with the App token.
+      if (source === "github_review") {
+        const reviewContext = githubReviewCallbackContextSchema.safeParse(rawContext);
+        if (!reviewContext.success) {
+          result.rejectReason = "invalid_callback_context";
+          return;
+        }
+        if (!this.completeGitHubReviewStatus) {
+          result.rejectReason = "no_github_review_status_handler";
+          return;
+        }
+        const outcome = await this.completeGitHubReviewStatus({
+          sessionId: callbackSessionId,
+          messageId,
+          context: reviewContext.data,
+          success,
+          ...(error != null ? { error } : {}),
+        });
+        result =
+          outcome === "written"
+            ? { delivered: true, attempts: 1 }
+            : { delivered: false, attempts: 1, rejectReason: outcome };
+        return;
       }
 
       // Route automation callbacks to the scheduler's completion function.
@@ -742,15 +782,15 @@ export class CallbackNotificationService {
     }
     const source = message.source ?? null;
 
-    // Automation runs and GitHub reviews have no tool-call progress consumer.
-    // Skip rather than spam best-effort bot callbacks.
+    // Automation runs and GitHub bot reviews have no tool-call progress
+    // consumer. Skip rather than spam best-effort bot callbacks.
     if (source === "automation" || source === "github") {
       this.log.debug("callback.tool_call", {
         message_id: messageId,
         source,
         tool,
         outcome: "skipped",
-        skip_reason: `${source}_no_consumer`,
+        skip_reason: source === "automation" ? "automation_no_consumer" : "github_no_consumer",
       });
       return;
     }

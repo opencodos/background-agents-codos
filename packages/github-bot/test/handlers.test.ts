@@ -14,7 +14,7 @@ import type * as GitHubAuth from "../src/github-auth";
 vi.mock("../src/github-auth", async (importOriginal) => ({
   ...(await importOriginal<typeof GitHubAuth>()),
   generateInstallationToken: vi.fn().mockResolvedValue("test-installation-token"),
-  postCommitStatus: vi.fn().mockResolvedValue({ ok: true }),
+  postReviewStatus: vi.fn().mockResolvedValue({ ok: true }),
   postReaction: vi.fn().mockResolvedValue(true),
   checkSenderPermission: vi.fn().mockResolvedValue({ hasPermission: true }),
   getPullRequestSnapshot: vi
@@ -58,7 +58,7 @@ import {
 } from "../src/handlers";
 import {
   generateInstallationToken,
-  postCommitStatus,
+  postReviewStatus,
   postReaction,
   checkSenderPermission,
   getPullRequestSnapshot,
@@ -282,7 +282,7 @@ const reviewCommentPayload: ReviewCommentPayload = {
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(generateInstallationToken).mockResolvedValue("test-installation-token");
-  vi.mocked(postCommitStatus).mockResolvedValue({ ok: true });
+  vi.mocked(postReviewStatus).mockResolvedValue({ ok: true });
   vi.mocked(postReaction).mockResolvedValue(true);
   vi.mocked(checkSenderPermission).mockResolvedValue({ hasPermission: true });
   vi.mocked(getPullRequestSnapshot).mockResolvedValue({
@@ -821,7 +821,7 @@ describe("handlePullRequestReviewTrigger", () => {
     await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
 
     expect(
-      vi.mocked(postCommitStatus).mock.calls.filter(([, , , sha]) => sha === "oldsha1")
+      vi.mocked(postReviewStatus).mock.calls.filter(([, , , sha]) => sha === "oldsha1")
     ).toEqual([]);
     const sweepCalls = getControlPlaneFetch(env).mock.calls.filter(
       ([url]: [string]) => url === "https://internal/internal/github-reviews/sweep"
@@ -852,14 +852,14 @@ describe("handlePullRequestReviewTrigger", () => {
       handler_action: "auto_review",
     });
     expect(generateInstallationToken).toHaveBeenCalled();
-    expect(postCommitStatus).toHaveBeenCalledWith(
+    expect(postReviewStatus).toHaveBeenCalledWith(
       "test-installation-token",
       "acme",
       "widgets",
       "abc123",
       {
         state: "pending",
-        context: "open-inspect",
+        context: "open-inspect/review",
         description: "Review in progress",
       },
       "Open-Inspect"
@@ -913,7 +913,7 @@ describe("handlePullRequestReviewTrigger", () => {
   });
 
   it("continues the review and logs why the installation cannot post statuses", async () => {
-    vi.mocked(postCommitStatus).mockResolvedValue({
+    vi.mocked(postReviewStatus).mockResolvedValue({
       ok: false,
       status: 403,
       error: "GitHub API returned 403",
@@ -984,7 +984,7 @@ describe("handlePullRequestReviewTrigger", () => {
         ([url]: [string]) => url === "https://internal/internal/github-reviews/sweep"
       )
     ).toHaveLength(0);
-    expect(postCommitStatus).not.toHaveBeenCalled();
+    expect(postReviewStatus).not.toHaveBeenCalled();
   });
 
   it("closes out through the lease when the control plane rejects the prompt", async () => {
@@ -1026,14 +1026,14 @@ describe("handlePullRequestReviewTrigger", () => {
         request: { owner: "acme", repo: "widgets", description: "Review failed to start" },
       },
     ]);
-    expect(postCommitStatus).toHaveBeenLastCalledWith(
+    expect(postReviewStatus).toHaveBeenLastCalledWith(
       "test-installation-token",
       "acme",
       "widgets",
       "abc123",
       {
         state: "error",
-        context: "open-inspect",
+        context: "open-inspect/review",
         description: "Review failed to start",
       },
       "Open-Inspect"
@@ -1073,7 +1073,7 @@ describe("handlePullRequestReviewTrigger", () => {
 
       expect(controlPlaneBodies(cpFetch, CLOSE_OUT_URL)).toEqual([]);
       const errorStatuses = vi
-        .mocked(postCommitStatus)
+        .mocked(postReviewStatus)
         .mock.calls.filter(([, , , , status]) => status.state === "error");
       expect(errorStatuses).toEqual([]);
     }
@@ -1107,7 +1107,7 @@ describe("handlePullRequestReviewTrigger", () => {
     ).rejects.toThrow("Prompt delivery failed: 409 Not promptable");
 
     const errorStatuses = vi
-      .mocked(postCommitStatus)
+      .mocked(postReviewStatus)
       .mock.calls.filter(([, , , , status]) => status.state === "error");
     expect(errorStatuses).toEqual([]);
     expect(controlPlaneBodies(cpFetch, FINALIZE_URL)).toEqual([]);
@@ -1322,7 +1322,7 @@ describe("handlePullRequestReviewTrigger", () => {
       repo: "widgets",
     });
     const statuses = vi
-      .mocked(postCommitStatus)
+      .mocked(postReviewStatus)
       .mock.calls.map(([, , , sha, status]) => [sha, status.state, status.description]);
     expect(statuses).toEqual([["abc123", "success", "Skipped — PR already approved"]]);
   });
@@ -1346,7 +1346,7 @@ describe("handlePullRequestReviewTrigger", () => {
       cpFetch.mock.invocationCallOrder[
         cpFetch.mock.calls.findIndex(([calledUrl]: [string]) => calledUrl === url)
       ];
-    const statusWrite = vi.mocked(postCommitStatus).mock.invocationCallOrder[0];
+    const statusWrite = vi.mocked(postReviewStatus).mock.invocationCallOrder[0];
     expect(callOrder("https://internal/internal/github-reviews/claim")).toBeLessThan(statusWrite);
     expect(statusWrite).toBeLessThan(callOrder("https://internal/internal/github-reviews/sweep"));
   });
@@ -1379,8 +1379,8 @@ describe("handlePullRequestReviewTrigger", () => {
     const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
 
     expect(result).toEqual({ outcome: "skipped", skip_reason: "pr_approved" });
-    expect(postCommitStatus).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(postCommitStatus).mock.invocationCallOrder[0]).toBeLessThan(
+    expect(postReviewStatus).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(postReviewStatus).mock.invocationCallOrder[0]).toBeLessThan(
       cpFetch.mock.invocationCallOrder[cpFetch.mock.invocationCallOrder.length - 1]
     );
   });
@@ -1398,7 +1398,7 @@ describe("handlePullRequestReviewTrigger", () => {
     const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
 
     expect(result).toEqual({ outcome: "skipped", skip_reason: "pr_approved" });
-    expect(postCommitStatus).not.toHaveBeenCalled();
+    expect(postReviewStatus).not.toHaveBeenCalled();
   });
 
   it("marks a fresh head that carries no status yet as skipped", async () => {
@@ -1414,7 +1414,7 @@ describe("handlePullRequestReviewTrigger", () => {
     await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
 
     expect(
-      vi.mocked(postCommitStatus).mock.calls.map(([, , , sha, status]) => [sha, status.state])
+      vi.mocked(postReviewStatus).mock.calls.map(([, , , sha, status]) => [sha, status.state])
     ).toEqual([["abc123", "success"]]);
   });
 
@@ -1438,7 +1438,7 @@ describe("handlePullRequestReviewTrigger", () => {
 
     expect(result).toMatchObject({ outcome: "processed", handler_action: "auto_review" });
     const statuses = vi
-      .mocked(postCommitStatus)
+      .mocked(postReviewStatus)
       .mock.calls.map(([, , , sha, status]) => [sha, status.state, status.description]);
     expect(statuses).toEqual([["abc123", "pending", "Review in progress"]]);
     // The only sweep is the review's own, after its session exists.
@@ -1453,7 +1453,7 @@ describe("handlePullRequestReviewTrigger", () => {
 
   it("reviews as normal when the skip status cannot be written", async () => {
     vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    vi.mocked(postCommitStatus)
+    vi.mocked(postReviewStatus)
       .mockResolvedValueOnce({ ok: false, status: 502, error: "GitHub API returned 502" })
       .mockResolvedValue({ ok: true });
     const env = createMockEnv();
@@ -1471,7 +1471,7 @@ describe("handlePullRequestReviewTrigger", () => {
     expect(calledUrls.indexOf("https://internal/sessions")).toBeLessThan(
       calledUrls.findIndex((url: string) => /github-reviews\/sweep$/.test(url))
     );
-    expect(vi.mocked(postCommitStatus).mock.calls.at(-1)?.[4]).toMatchObject({ state: "pending" });
+    expect(vi.mocked(postReviewStatus).mock.calls.at(-1)?.[4]).toMatchObject({ state: "pending" });
   });
 
   it("reviews as normal, writing no skip, when the stand-down's claim fails", async () => {
@@ -1498,7 +1498,7 @@ describe("handlePullRequestReviewTrigger", () => {
 
     expect(result).toMatchObject({ outcome: "processed", handler_action: "auto_review" });
     expect(
-      vi.mocked(postCommitStatus).mock.calls.map(([, , , , status]) => status.description)
+      vi.mocked(postReviewStatus).mock.calls.map(([, , , , status]) => status.description)
     ).toEqual(["Review in progress"]);
   });
 
@@ -1515,7 +1515,7 @@ describe("handlePullRequestReviewTrigger", () => {
         error: "GitHub API returned 502",
       });
     } else {
-      vi.mocked(postCommitStatus)
+      vi.mocked(postReviewStatus)
         .mockResolvedValueOnce({ ok: false, status: 502, error: "GitHub API returned 502" })
         .mockResolvedValue({ ok: true });
     }
@@ -1564,7 +1564,7 @@ describe("handlePullRequestReviewTrigger", () => {
     expect(getControlPlaneFetch(env).mock.calls.some(([url]) => /github-reviews\//.test(url))).toBe(
       false
     );
-    expect(postCommitStatus).not.toHaveBeenCalled();
+    expect(postReviewStatus).not.toHaveBeenCalled();
   });
 
   it("does nothing for an approved event once the PR has closed", async () => {
@@ -1588,7 +1588,7 @@ describe("handlePullRequestReviewTrigger", () => {
     expect(getControlPlaneFetch(env).mock.calls.some(([url]) => /github-reviews\//.test(url))).toBe(
       false
     );
-    expect(postCommitStatus).not.toHaveBeenCalled();
+    expect(postReviewStatus).not.toHaveBeenCalled();
   });
 
   it("reviews as normal when the approval lookup fails", async () => {
@@ -1775,7 +1775,7 @@ describe("handlePullRequestReviewTrigger", () => {
     );
 
     expect(result).toEqual({ outcome: "skipped", skip_reason: "superseded" });
-    expect(postCommitStatus).not.toHaveBeenCalled();
+    expect(postReviewStatus).not.toHaveBeenCalled();
   });
 
   it("still returns processed when the stale-review sweep fails", async () => {
@@ -1959,7 +1959,7 @@ describe("handleReviewRequested", () => {
       handleReviewRequested(env, createMockLogger(), reviewRequestedPayload, "trace-review-failed")
     ).rejects.toThrow("Prompt delivery failed: 400 Bad request");
 
-    expect(postCommitStatus).toHaveBeenNthCalledWith(
+    expect(postReviewStatus).toHaveBeenNthCalledWith(
       1,
       "test-installation-token",
       "acme",
@@ -1967,19 +1967,19 @@ describe("handleReviewRequested", () => {
       "abc123",
       {
         state: "pending",
-        context: "open-inspect",
+        context: "open-inspect/review",
         description: "Review in progress",
       },
       "Open-Inspect"
     );
-    expect(postCommitStatus).toHaveBeenLastCalledWith(
+    expect(postReviewStatus).toHaveBeenLastCalledWith(
       "test-installation-token",
       "acme",
       "widgets",
       "abc123",
       {
         state: "error",
-        context: "open-inspect",
+        context: "open-inspect/review",
         description: "Review failed to start",
       },
       "Open-Inspect"

@@ -4,10 +4,11 @@ import {
   generateInstallationToken,
   postReaction,
   postIssueComment,
-  postCommitStatus,
+  postReviewStatus,
   checkSenderPermission,
   getPullRequestApproval,
   getReviewStatusState,
+  readLatestCommitStatus,
   GITHUB_API_REQUEST_TIMEOUT_MS,
 } from "../src/github-auth";
 
@@ -164,7 +165,7 @@ describe("postReaction", () => {
   });
 });
 
-describe("postCommitStatus", () => {
+describe("postReviewStatus", () => {
   const originalFetch = globalThis.fetch;
 
   beforeEach(() => {
@@ -178,14 +179,14 @@ describe("postCommitStatus", () => {
   it("posts the status to the exact commit SHA", async () => {
     vi.mocked(globalThis.fetch).mockResolvedValue(new Response("", { status: 201 }));
 
-    const result = await postCommitStatus(
+    const result = await postReviewStatus(
       "test-token",
       "acme",
       "widgets",
       "abc123",
       {
         state: "pending",
-        context: "open-inspect",
+        context: "open-inspect/review",
         description: "Review in progress",
       },
       "Acme Bot"
@@ -204,7 +205,7 @@ describe("postCommitStatus", () => {
         },
         body: JSON.stringify({
           state: "pending",
-          context: "open-inspect",
+          context: "open-inspect/review",
           description: "Review in progress",
         }),
         signal: expect.any(AbortSignal),
@@ -216,9 +217,9 @@ describe("postCommitStatus", () => {
     vi.mocked(globalThis.fetch).mockResolvedValue(new Response("", { status: 201 }));
     const targetUrl = "https://github.com/acme/widgets/pull/42#pullrequestreview-100";
 
-    await postCommitStatus("test-token", "acme", "widgets", "abc123", {
+    await postReviewStatus("test-token", "acme", "widgets", "abc123", {
       state: "success",
-      context: "open-inspect",
+      context: "open-inspect/review",
       description: "Review completed",
       targetUrl,
     });
@@ -226,7 +227,7 @@ describe("postCommitStatus", () => {
     const [, request] = vi.mocked(globalThis.fetch).mock.calls[0];
     expect(JSON.parse(request?.body as string)).toEqual({
       state: "success",
-      context: "open-inspect",
+      context: "open-inspect/review",
       description: "Review completed",
       target_url: targetUrl,
     });
@@ -239,9 +240,9 @@ describe("postCommitStatus", () => {
       })
     );
 
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
+    const result = await postReviewStatus("test-token", "acme", "widgets", "abc123", {
       state: "pending",
-      context: "open-inspect",
+      context: "open-inspect/review",
       description: "Review in progress",
     });
 
@@ -261,9 +262,9 @@ describe("postCommitStatus", () => {
       })
     );
 
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
+    const result = await postReviewStatus("test-token", "acme", "widgets", "abc123", {
       state: "pending",
-      context: "open-inspect",
+      context: "open-inspect/review",
       description: "Review in progress",
     });
 
@@ -282,9 +283,9 @@ describe("postCommitStatus", () => {
       )
     );
 
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
+    const result = await postReviewStatus("test-token", "acme", "widgets", "abc123", {
       state: "pending",
-      context: "open-inspect",
+      context: "open-inspect/review",
       description: "Review in progress",
     });
 
@@ -299,9 +300,9 @@ describe("postCommitStatus", () => {
     vi.spyOn(response, "text").mockRejectedValue(new Error("stream reset"));
     vi.mocked(globalThis.fetch).mockResolvedValue(response);
 
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
+    const result = await postReviewStatus("test-token", "acme", "widgets", "abc123", {
       state: "pending",
-      context: "open-inspect",
+      context: "open-inspect/review",
       description: "Review in progress",
     });
 
@@ -311,9 +312,9 @@ describe("postCommitStatus", () => {
   it("does not treat a server error as permanent", async () => {
     vi.mocked(globalThis.fetch).mockResolvedValue(new Response("", { status: 502 }));
 
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
+    const result = await postReviewStatus("test-token", "acme", "widgets", "abc123", {
       state: "pending",
-      context: "open-inspect",
+      context: "open-inspect/review",
       description: "Review in progress",
     });
 
@@ -323,9 +324,9 @@ describe("postCommitStatus", () => {
   it("returns the network error when the request fails", async () => {
     vi.mocked(globalThis.fetch).mockRejectedValue(new Error("connection reset"));
 
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
+    const result = await postReviewStatus("test-token", "acme", "widgets", "abc123", {
       state: "pending",
-      context: "open-inspect",
+      context: "open-inspect/review",
       description: "Review in progress",
     });
 
@@ -759,7 +760,7 @@ describe("getReviewStatusState", () => {
           state: "pending",
           statuses: [
             { context: "ci/build", state: "success" },
-            { context: "open-inspect", state: "pending" },
+            { context: "open-inspect/review", state: "pending" },
           ],
         }),
         { status: 200 }
@@ -804,7 +805,7 @@ describe("getReviewStatusState", () => {
       .mockResolvedValueOnce(
         Response.json({
           total_count: 101,
-          statuses: [{ context: "open-inspect", state: "success" }],
+          statuses: [{ context: "open-inspect/review", state: "success" }],
         })
       );
 
@@ -855,5 +856,55 @@ describe("getReviewStatusState", () => {
       permanent: true,
       error: "GitHub API returned 404",
     });
+  });
+});
+
+describe("readLatestCommitStatus", () => {
+  const originalFetch = globalThis.fetch;
+  const params = { repositoryPath: "acme/widgets", sha: "abc", context: "open-inspect/review" };
+  const page = (n: number) =>
+    `https://api.github.com/repos/acme/widgets/commits/abc/statuses?per_page=100&page=${n}`;
+
+  beforeEach(() => {
+    globalThis.fetch = vi.fn();
+  });
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it("reads past a full page of other contexts' statuses", async () => {
+    const others = Array.from({ length: 100 }, (_, i) => ({
+      context: `ci/${i}`,
+      state: "success",
+      target_url: null,
+    }));
+    vi.mocked(globalThis.fetch).mockImplementation(async (input) =>
+      String(input) === page(1)
+        ? Response.json(others)
+        : Response.json([
+            { context: "open-inspect/review", state: "pending", target_url: "https://x/session/s" },
+          ])
+    );
+
+    await expect(readLatestCommitStatus("token", params)).resolves.toEqual({
+      state: "pending",
+      targetUrl: "https://x/session/s",
+    });
+    expect(globalThis.fetch).toHaveBeenCalledWith(page(2), expect.anything());
+  });
+
+  it("returns null once a short page ends the listing", async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValue(Response.json([]));
+
+    await expect(readLatestCommitStatus("token", params)).resolves.toBeNull();
+    expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns undefined when a page cannot be read", async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValue(new Response(null, { status: 502 }));
+
+    await expect(readLatestCommitStatus("token", params)).resolves.toBeUndefined();
   });
 });

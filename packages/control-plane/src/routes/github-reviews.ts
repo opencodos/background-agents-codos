@@ -8,7 +8,7 @@
  * cancelling the stale session's DO and its active descendants so at most
  * one review session per PR is ever running.
  *
- * Ownership of a review's terminal `open-inspect` commit status: the only
+ * Ownership of a review's terminal `open-inspect/review` commit status: the only
  * token that permits writing one is the PR's submission lease in
  * github_review_state (one slot per PR). An agent takes it under its own
  * session id, only while its session is the latest generation and its turn

@@ -2,6 +2,7 @@ import {
   createSessionResponseSchema,
   sendPromptResponseSchema,
   type GitHubReviewCallbackContext,
+  type GitHubReviewCloseOutContext,
 } from "@open-inspect/shared/types/session-api";
 import type { HarnessId } from "@open-inspect/shared/harnesses";
 import { z } from "zod";
@@ -86,13 +87,21 @@ export async function sendPrompt(
   env: Env,
   traceId: string,
   sessionId: string,
-  params: { content: string; authorId: string; callbackContext?: GitHubReviewCallbackContext }
+  params: {
+    content: string;
+    authorId: string;
+    /**
+     * The review's commit status: upstream's, which the control plane replaces when the prompt
+     * ends, or the fork review flow's, which the github-bot closes out.
+     */
+    callbackContext?: GitHubReviewCallbackContext | GitHubReviewCloseOutContext;
+  }
 ): Promise<string> {
   const url = `https://internal/sessions/${sessionId}/prompt`;
   const bodyText = JSON.stringify({
     content: params.content,
     source: "github",
-    callbackContext: params.callbackContext,
+    ...(params.callbackContext ? { callbackContext: params.callbackContext } : {}),
   });
   const response = await signedControlPlaneFetch(env, {
     method: "POST",

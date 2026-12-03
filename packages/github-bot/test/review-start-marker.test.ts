@@ -12,7 +12,7 @@ import type { Env, PullRequestReviewTriggerPayload } from "../src/types";
 vi.mock("../src/github-auth", async (importOriginal) => ({
   ...(await importOriginal<typeof GitHubAuthModule>()),
   generateInstallationToken: vi.fn(),
-  postCommitStatus: vi.fn(),
+  postReviewStatus: vi.fn(),
   postReaction: vi.fn(),
   checkSenderPermission: vi.fn(),
   getPullRequestSnapshot: vi.fn(),
@@ -44,7 +44,7 @@ import {
   getPullRequestApproval,
   getPullRequestSnapshot,
   getReviewStatusState,
-  postCommitStatus,
+  postReviewStatus,
   postReaction,
 } from "../src/github-auth";
 import { handlePullRequestReviewTrigger } from "../src/handlers";
@@ -257,7 +257,7 @@ function createGitHub() {
   };
   let held: { sent: PromiseWithResolvers<void>; land: PromiseWithResolvers<void> } | null = null;
 
-  vi.mocked(postCommitStatus).mockImplementation(async (_token, _owner, _repo, sha, status) => {
+  vi.mocked(postReviewStatus).mockImplementation(async (_token, _owner, _repo, sha, status) => {
     if (status.state === "pending" && held) {
       const { sent, land } = held;
       held = null;
@@ -603,7 +603,7 @@ describe("a start marker's lease after its write", () => {
   ])("%s", async (_name, writeResult, holder) => {
     const controlPlane = createControlPlane();
     createGitHub();
-    vi.mocked(postCommitStatus).mockResolvedValueOnce(writeResult);
+    vi.mocked(postReviewStatus).mockResolvedValueOnce(writeResult);
     const env = createEnv(controlPlane.fetch);
 
     await expect(

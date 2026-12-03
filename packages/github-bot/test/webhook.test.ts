@@ -5,7 +5,7 @@ import type { Env } from "../src/types";
 
 vi.mock("../src/github-auth", () => ({
   generateInstallationToken: vi.fn().mockResolvedValue("installation-token"),
-  postCommitStatus: vi.fn().mockResolvedValue({ ok: true }),
+  postReviewStatus: vi.fn().mockResolvedValue({ ok: true }),
   postReaction: vi.fn().mockResolvedValue(true),
   postIssueComment: vi.fn().mockResolvedValue(true),
   checkSenderPermission: vi.fn().mockResolvedValue({ hasPermission: true }),
@@ -20,7 +20,7 @@ vi.mock("../src/github-auth", () => ({
   REVIEW_STALE_DESCRIPTION: "Review skipped: PR changed before submission",
   REVIEW_PENDING_DESCRIPTION: "Review in progress",
   REVIEW_START_FAILED_DESCRIPTION: "Review failed to start",
-  REVIEW_STATUS_CONTEXT: "open-inspect",
+  REVIEW_STATUS_CONTEXT: "open-inspect/review",
   REVIEW_SUPERSEDED_DESCRIPTION: "Superseded by a newer commit",
 }));
 

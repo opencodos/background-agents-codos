@@ -1,6 +1,6 @@
 /**
  * A PR review's path through startSession: the steps that keep one live review per PR and publish
- * it as the PR head's `open-inspect` status (review supersession), and that let a standing
+ * it as the PR head's `open-inspect/review` status (review supersession), and that let a standing
  * approval end automatic reviewing. startSession runs them in this order:
  *
  * 1. standDownIfApproved — after caller gating, before the acknowledgment reaction.
@@ -12,13 +12,13 @@
 
 import {
   REVIEW_SUPERSEDED_CODE,
-  type GitHubReviewCallbackContext,
+  type GitHubReviewCloseOutContext,
 } from "@open-inspect/shared/types/session-api";
 import {
   getPullRequestApproval,
   getPullRequestSnapshot,
   getReviewStatusState,
-  postCommitStatus,
+  postReviewStatus,
   REVIEW_PENDING_DESCRIPTION,
   REVIEW_SKIPPED_APPROVED_DESCRIPTION,
   REVIEW_START_FAILED_DESCRIPTION,
@@ -317,7 +317,7 @@ async function postPendingReviewStatus(
     return;
   }
 
-  const result = await postCommitStatus(
+  const result = await postReviewStatus(
     token,
     target.owner,
     target.repo,
@@ -366,7 +366,7 @@ export async function sendReviewPrompt(
   message: { content: string; authorId: string }
 ): Promise<string> {
   const { env, log, traceId, owner, repo, prNumber, headSha } = review;
-  const callbackContext: GitHubReviewCallbackContext = {
+  const callbackContext: GitHubReviewCloseOutContext = {
     source: "github",
     owner,
     repo,
@@ -395,7 +395,7 @@ export async function sendReviewPrompt(
  * - `stale`: the live PR no longer matches the event (another head, closed, or back to draft).
  *   Nothing was claimed, swept, or written: a delayed event must not act on a newer head's review.
  * - `review`: the skip could not be established safely, so review the PR as normal instead. A
- *   stand-down without its status would leave the head with no `open-inspect` status at all (a
+ *   stand-down without its status would leave the head with no `open-inspect/review` status at all (a
  *   required check that never appears), or a swept same-head review's close-out publishing an
  *   error — and nothing would ever retry it. The claim is released first when it was taken, so
  *   the previous review can still publish if the fallback review cannot start.
@@ -474,7 +474,7 @@ async function standDownApprovedReview(
     await releaseReviewGeneration(env, log, traceId, { ...params, generation });
     return "review";
   } else if (status.state === null || status.state === "pending") {
-    const result = await postCommitStatus(
+    const result = await postReviewStatus(
       token,
       target.owner,
       target.repo,

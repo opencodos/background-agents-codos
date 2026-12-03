@@ -12,9 +12,9 @@ For day-to-day usage, see the user-facing
 [GitHub integration guide](../../docs/integrations/GITHUB.md).
 
 The bot is a **webhook-to-session translator** — it verifies webhooks, posts a pending
-`open-inspect` commit status and an acknowledgment reaction, creates a session through the control
-plane, and sends a prompt. The agent in the sandbox posts the review and replaces the pending status
-with a successful status linked to that review.
+`open-inspect/review` commit status and an acknowledgment reaction, creates a session through the
+control plane, and sends a prompt. The agent in the sandbox posts the review and replaces the
+pending status with a successful status linked to that review.
 
 Webhook deliveries are deduplicated with Cloudflare KV using `X-GitHub-Delivery`, so GitHub retries
 and manual redeliveries do not create duplicate sessions.
@@ -80,6 +80,7 @@ set it to `true` and deploy again to add the `CONTROL_PLANE` binding, and the co
 | `AUTOFIX_QUEUE`              | Queue                 | Durable handoff for pull request feedback eligible for Autofix                      |
 | `CONTROL_PLANE`              | Service binding       | Fetcher to the control plane worker                                                 |
 | `DEPLOYMENT_NAME`            | Plain text            | Deployment identifier for logging                                                   |
+| `WEB_APP_URL`                | Plain text (optional) | Web app base URL that review statuses link to; unset writes no review status        |
 | `DEFAULT_MODEL`              | Plain text            | Model ID for new sessions (e.g., `anthropic/claude-haiku-5-5`)                      |
 | `GITHUB_BOT_USERNAME`        | Plain text            | Bot's GitHub login (e.g., `my-app[bot]`) for @mention detection and loop prevention |
 | `GITHUB_REVIEWER_USERNAME`   | Plain text (optional) | Reviewer App login (e.g., `my-reviewer[bot]`); unset uses the main App              |
@@ -200,20 +201,20 @@ processing.
 8. Sweep and cancel review sessions for the PR that hold an older generation, naming the repository.
    An older review whose head a push replaced keeps its fence row with a close-out request, so its
    pending status is closed out like any other ending (see [Review Close-Out](#review-close-out)).
-9. Post a pending `open-inspect` status on `pull_request.head.sha`, holding the PR's submission
-   lease (`POST /internal/github-reviews/start-marker`). The lease is granted on the agent's terms,
-   only while this review is still the PR's latest and its turn has not been closed out, but for 30
-   seconds instead of the submission lease's 2 minutes: the review's own agent may reach submission
-   right behind it. A `409` (superseded, or already closed out) writes nothing. A `423` (another
-   holder's lease is live) is retried for up to 5 seconds; after that, or when the control plane
-   fails or has not answered within those 5 seconds, the review runs without a start marker. The
-   lease is released once GitHub has settled the write, by landing it or refusing it with a 4xx; a
-   release still unanswered after 2 seconds is given up, leaving the lease to expire. After a 5xx, a
-   transport error or a timeout the write may still land, so the lease is kept until it expires. No
-   close-out of this review then reads the head while its start marker may still land, given that
-   GitHub lands a write within the bot's request timeout or never: the same assumption behind a
-   close-out never starting its write with less than a request timeout plus 5 seconds of its lease
-   left.
+9. Post a pending `open-inspect/review` status on `pull_request.head.sha`, holding the PR's
+   submission lease (`POST /internal/github-reviews/start-marker`). The lease is granted on the
+   agent's terms, only while this review is still the PR's latest and its turn has not been closed
+   out, but for 30 seconds instead of the submission lease's 2 minutes: the review's own agent may
+   reach submission right behind it. A `409` (superseded, or already closed out) writes nothing. A
+   `423` (another holder's lease is live) is retried for up to 5 seconds; after that, or when the
+   control plane fails or has not answered within those 5 seconds, the review runs without a start
+   marker. The lease is released once GitHub has settled the write, by landing it or refusing it
+   with a 4xx; a release still unanswered after 2 seconds is given up, leaving the lease to expire.
+   After a 5xx, a transport error or a timeout the write may still land, so the lease is kept until
+   it expires. No close-out of this review then reads the head while its start marker may still
+   land, given that GitHub lands a write within the bot's request timeout or never: the same
+   assumption behind a close-out never starting its write with less than a request timeout plus 5
+   seconds of its lease left.
 10. Send the code review prompt. Its submission step is one shell script that first takes the PR's
     submission lease from the control plane: a 423 (another holder's lease is live) is retried for
     up to 100 seconds, and a 409 (superseded, or the turn was already closed out) exits without
@@ -250,8 +251,8 @@ App as the reviewer, so the button names it rather than the webhook App; both lo
    retried.
 4. Run the same freshness check, generation claim, fenced session creation (with conditional claim
    release on failure), and stale-review sweep as the auto-review path.
-5. Post the pending `open-inspect` status on `pull_request.head.sha` under the lease, as step 9
-   above.
+5. Post the pending `open-inspect/review` status on `pull_request.head.sha` under the lease, as step
+   9 above.
 6. Send the code review prompt, which posts the successful status after the review. As with
    auto-review, reviews of the submitting App's own PRs use `COMMENT`.
 
@@ -270,8 +271,8 @@ bot (see [Review Close-Out](#review-close-out)).
 
 ### Review Close-Out
 
-Every terminal `open-inspect` status is written by the holder of its PR's submission lease: the
-review's agent (its `success`, or the stale-PR `error`), or a close-out holding the lease as
+Every terminal `open-inspect/review` status is written by the holder of its PR's submission lease:
+the review's agent (its `success`, or the stale-PR `error`), or a close-out holding the lease as
 `close-out:<sessionId>:<nonce>` — a fresh id per grant. A close-out replaces only a status that is
 still `pending`. The handler's `pending` start marker holds the same lease while it is written, as
 `start-marker:<sessionId>:<nonce>`.
@@ -289,9 +290,9 @@ sends it to `POST /callbacks/complete`. The bot then:
    newer admitted review of the same head owns the status, or it was already closed out). Neither
    writes anything now: the control plane's reaper re-drives owed close-outs every minute through
    `POST /callbacks/review-close-out`, least recently attempted first, until each is granted.
-3. After acknowledging, it reads the commit's `open-inspect` status (paging through the combined
-   status) and leaves a terminal one alone, and leaves a merged or closed PR alone. A commit with no
-   `open-inspect` status at all still gets the terminal write.
+3. After acknowledging, it reads the commit's `open-inspect/review` status (paging through the
+   combined status) and leaves a terminal one alone, and leaves a merged or closed PR alone. A
+   commit with no `open-inspect/review` status at all still gets the terminal write.
 4. Otherwise it posts `error`: "Superseded by a newer commit" for a review a push replaced;
    `Review did not finish: <the session's reason>`; or "Review did not publish" for a turn that
    ended successfully without replacing the status. It never starts that write with less than a

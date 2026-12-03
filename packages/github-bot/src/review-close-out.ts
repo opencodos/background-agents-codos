@@ -20,7 +20,7 @@ import {
   generateInstallationToken,
   getPullRequestSnapshot,
   getReviewStatusState,
-  postCommitStatus,
+  postReviewStatus,
   REVIEW_DID_NOT_FINISH_PREFIX,
   REVIEW_NOT_PUBLISHED_DESCRIPTION,
   REVIEW_STATUS_CONTEXT,
@@ -206,7 +206,7 @@ async function writeTerminalStatus(
   const description = grant.superseded
     ? REVIEW_SUPERSEDED_DESCRIPTION
     : (grant.description ?? REVIEW_NOT_PUBLISHED_DESCRIPTION);
-  const result = await postCommitStatus(
+  const result = await postReviewStatus(
     token,
     owner,
     repo,

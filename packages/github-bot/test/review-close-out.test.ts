@@ -8,14 +8,14 @@ vi.mock("../src/github-auth", async (importOriginal) => ({
   generateInstallationToken: vi.fn(),
   getReviewStatusState: vi.fn(),
   getPullRequestSnapshot: vi.fn(),
-  postCommitStatus: vi.fn(),
+  postReviewStatus: vi.fn(),
 }));
 
 import {
   generateInstallationToken,
   getPullRequestSnapshot,
   getReviewStatusState,
-  postCommitStatus,
+  postReviewStatus,
 } from "../src/github-auth";
 import {
   closeOutDescription,
@@ -101,7 +101,7 @@ beforeEach(() => {
     state: "open",
     draft: false,
   });
-  vi.mocked(postCommitStatus).mockResolvedValue({ ok: true });
+  vi.mocked(postReviewStatus).mockResolvedValue({ ok: true });
 });
 
 describe("requestCloseOut", () => {
@@ -143,14 +143,14 @@ describe("completeCloseOut", () => {
     const outcome = await completeCloseOut(env, createMockLogger(), grant(), "trace-1");
 
     expect(outcome).toBe("closed_out");
-    expect(postCommitStatus).toHaveBeenCalledWith(
+    expect(postReviewStatus).toHaveBeenCalledWith(
       "installation-token",
       "acme",
       "widgets",
       "abc123",
       {
         state: "error",
-        context: "open-inspect",
+        context: "open-inspect/review",
         description: "Review did not finish: Execution timed out (stuck processing)",
       },
       "Open-Inspect"
@@ -163,7 +163,7 @@ describe("completeCloseOut", () => {
 
     await completeCloseOut(env, createMockLogger(), grant({ superseded: true }), "trace-1");
 
-    expect(vi.mocked(postCommitStatus).mock.calls[0][4].description).toBe(
+    expect(vi.mocked(postReviewStatus).mock.calls[0][4].description).toBe(
       "Superseded by a newer commit"
     );
   });
@@ -173,7 +173,7 @@ describe("completeCloseOut", () => {
 
     await completeCloseOut(env, createMockLogger(), grant({ description: null }), "trace-1");
 
-    expect(vi.mocked(postCommitStatus).mock.calls[0][4].description).toBe(
+    expect(vi.mocked(postReviewStatus).mock.calls[0][4].description).toBe(
       "Review did not publish — push again to retry"
     );
   });
@@ -187,7 +187,7 @@ describe("completeCloseOut", () => {
       const outcome = await completeCloseOut(env, createMockLogger(), grant(), "trace-1");
 
       expect(outcome).toBe("already_terminal");
-      expect(postCommitStatus).not.toHaveBeenCalled();
+      expect(postReviewStatus).not.toHaveBeenCalled();
       expect(finalizeOutcomes(cpFetch)).toEqual(["done"]);
     }
   );
@@ -200,7 +200,7 @@ describe("completeCloseOut", () => {
     const outcome = await completeCloseOut(env, createMockLogger(), grant(), "trace-1");
 
     expect(outcome).toBe("closed_out");
-    expect(postCommitStatus).toHaveBeenCalledTimes(1);
+    expect(postReviewStatus).toHaveBeenCalledTimes(1);
     expect(finalizeOutcomes(cpFetch)).toEqual(["done"]);
   });
 
@@ -216,7 +216,7 @@ describe("completeCloseOut", () => {
     const outcome = await completeCloseOut(env, createMockLogger(), grant(), "trace-1");
 
     expect(outcome).toBe("pr_not_open");
-    expect(postCommitStatus).not.toHaveBeenCalled();
+    expect(postReviewStatus).not.toHaveBeenCalled();
     expect(finalizeOutcomes(cpFetch)).toEqual(["done"]);
   });
 
@@ -240,7 +240,7 @@ describe("completeCloseOut", () => {
     const outcome = await completeCloseOut(env, createMockLogger(), grant(), "trace-1");
 
     expect(outcome).toBe("status_unreadable");
-    expect(postCommitStatus).not.toHaveBeenCalled();
+    expect(postReviewStatus).not.toHaveBeenCalled();
     expect(finalizeOutcomes(cpFetch)).toEqual(["retry"]);
   });
 
@@ -257,14 +257,14 @@ describe("completeCloseOut", () => {
     const outcome = await completeCloseOut(env, createMockLogger(), grant(), "trace-1");
 
     expect(outcome).toBe("status_refused");
-    expect(postCommitStatus).not.toHaveBeenCalled();
+    expect(postReviewStatus).not.toHaveBeenCalled();
     expect(finalizeOutcomes(cpFetch)).toEqual(["done"]);
   });
 
   it.each([403, 404, 422])(
     "finalizes without retrying when GitHub permanently refuses the write with %i",
     async (status) => {
-      vi.mocked(postCommitStatus).mockResolvedValueOnce({
+      vi.mocked(postReviewStatus).mockResolvedValueOnce({
         ok: false,
         status,
         permanent: true,
@@ -289,7 +289,7 @@ describe("completeCloseOut", () => {
     async (status) => {
       // F4: nothing written means the status is still pending; only a later attempt can end it.
       // A 403 here is a rate limit: GitHub marks those, and they are not permanent.
-      vi.mocked(postCommitStatus).mockResolvedValueOnce({
+      vi.mocked(postReviewStatus).mockResolvedValueOnce({
         ok: false,
         status,
         permanent: false,
@@ -344,7 +344,7 @@ describe("completeCloseOut", () => {
     );
 
     expect(outcome).toBe("lease_budget_exhausted");
-    expect(postCommitStatus).not.toHaveBeenCalled();
+    expect(postReviewStatus).not.toHaveBeenCalled();
     expect(finalizeOutcomes(cpFetch)).toEqual(["retry"]);
   });
 });
@@ -363,7 +363,7 @@ describe("closeOutReviewStatus", () => {
 
     expect(generateInstallationToken).not.toHaveBeenCalled();
     expect(getReviewStatusState).not.toHaveBeenCalled();
-    expect(postCommitStatus).not.toHaveBeenCalled();
+    expect(postReviewStatus).not.toHaveBeenCalled();
     expect(finalizeOutcomes(cpFetch)).toEqual([]);
   });
 });

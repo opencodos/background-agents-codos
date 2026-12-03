@@ -1,4 +1,5 @@
 import { DEFAULT_APP_NAME } from "@open-inspect/shared/app-name";
+import { GITHUB_REVIEW_STATUS_CONTEXT } from "@open-inspect/shared/types/session-api";
 import { z } from "zod";
 
 export const GITHUB_API_REQUEST_TIMEOUT_MS = 10_000;
@@ -27,7 +28,8 @@ const COMBINED_STATUS_PAGE_SIZE = 100;
 /** GitHub rejects a commit status description longer than this. */
 export const COMMIT_STATUS_DESCRIPTION_MAX_CHARS = 140;
 
-export const REVIEW_STATUS_CONTEXT = "open-inspect";
+/** The review status context: upstream's, so branch protection requires one name either way. */
+export const REVIEW_STATUS_CONTEXT = GITHUB_REVIEW_STATUS_CONTEXT;
 export const REVIEW_PENDING_DESCRIPTION = "Review in progress";
 export const REVIEW_COMPLETED_DESCRIPTION = "Review completed";
 export const REVIEW_START_FAILED_DESCRIPTION = "Review failed to start";
@@ -271,7 +273,7 @@ export async function postIssueComment(
   }
 }
 
-export async function postCommitStatus(
+export async function postReviewStatus(
   token: string,
   owner: string,
   repo: string,
@@ -506,4 +508,100 @@ export async function getPullRequestApproval(
     if (verdict === "APPROVED") return { ok: true, approved: true };
   }
   return { ok: true, approved: false };
+}
+
+export type CommitStatusState = "pending" | "success" | "failure" | "error";
+
+function githubJsonHeaders(token: string, userAgent: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": userAgent,
+  };
+}
+
+/** Write a commit status. Returns the HTTP status, or null when the request did not complete. */
+export async function postCommitStatus(
+  token: string,
+  params: {
+    repositoryPath: string;
+    sha: string;
+    state: CommitStatusState;
+    context: string;
+    description: string;
+    targetUrl: string;
+  },
+  userAgent: string = DEFAULT_APP_NAME
+): Promise<number | null> {
+  try {
+    const response = await fetch(
+      `https://api.github.com/repos/${params.repositoryPath}/statuses/${params.sha}`,
+      {
+        method: "POST",
+        headers: githubJsonHeaders(token, userAgent),
+        body: JSON.stringify({
+          state: params.state,
+          context: params.context,
+          description: params.description,
+          target_url: params.targetUrl,
+        }),
+        signal: AbortSignal.timeout(GITHUB_API_REQUEST_TIMEOUT_MS),
+      }
+    );
+    await response.body?.cancel();
+    return response.status;
+  } catch {
+    return null;
+  }
+}
+
+const commitStatusesResponseSchema = z.array(
+  z.object({ context: z.string(), state: z.string(), target_url: z.string().nullable() })
+);
+
+/** Statuses of one commit read per page: GitHub lists them newest first. */
+const COMMIT_STATUS_READ_PAGE_SIZE = 100;
+
+/** Pages read before giving up: GitHub caps a commit at 1000 statuses, so this reaches them all. */
+const COMMIT_STATUS_READ_MAX_PAGES = 10;
+
+export interface LatestCommitStatus {
+  state: string;
+  targetUrl: string | null;
+}
+
+/**
+ * The newest status `context` has on a commit: null when the commit has none, undefined when a
+ * page could not be read. Other contexts' statuses written since push it down the newest-first
+ * listing, so later pages are read until it is found.
+ */
+export async function readLatestCommitStatus(
+  token: string,
+  params: { repositoryPath: string; sha: string; context: string },
+  userAgent: string = DEFAULT_APP_NAME
+): Promise<LatestCommitStatus | null | undefined> {
+  try {
+    for (let page = 1; page <= COMMIT_STATUS_READ_MAX_PAGES; page++) {
+      const response = await fetch(
+        `https://api.github.com/repos/${params.repositoryPath}/commits/${params.sha}/statuses?per_page=${COMMIT_STATUS_READ_PAGE_SIZE}&page=${page}`,
+        {
+          headers: githubJsonHeaders(token, userAgent),
+          signal: AbortSignal.timeout(GITHUB_API_REQUEST_TIMEOUT_MS),
+        }
+      );
+      if (!response.ok) {
+        await response.body?.cancel();
+        return undefined;
+      }
+      const parsed = commitStatusesResponseSchema.safeParse(await response.json());
+      if (!parsed.success) return undefined;
+      const latest = parsed.data.find((status) => status.context === params.context);
+      if (latest) return { state: latest.state, targetUrl: latest.target_url };
+      if (parsed.data.length < COMMIT_STATUS_READ_PAGE_SIZE) return null;
+    }
+    return null;
+  } catch {
+    return undefined;
+  }
 }
