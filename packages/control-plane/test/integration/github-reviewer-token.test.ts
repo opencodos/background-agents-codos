@@ -130,59 +130,7 @@ async function githubBotSession(
   });
   await seedSandboxAuth(stub, { authToken: "sandbox-token", sandboxId: "sandbox-1" });
   await seedPrompt(stub, BOT_PROMPT);
-  await holdReviewLease(sessionName);
   return stub;
-}
-
-let claimedPullRequests = 0;
-
-/**
- * Fence `sessionName` as generation 1 of a fresh pull request of the reviewed repository and give
- * the PR's submission lease to `leaseHolder`, as the review's submission script takes it before
- * its token fetch. `latestGeneration` above 1 means a newer review has superseded this one.
- */
-async function holdReviewLease(
-  sessionName: string,
-  options: { latestGeneration?: number; leaseHolder?: string | null } = {}
-): Promise<void> {
-  const { latestGeneration = 1, leaseHolder = sessionName } = options;
-  const prNumber = ++claimedPullRequests;
-  const now = Date.now();
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO github_review_state
-         (repo_id, pr_number, latest_generation, updated_at, lease_session_id, lease_expires_at)
-       VALUES (?, ?, ?, ?, ?, ?)`
-    ).bind(
-      REVIEWED_REPO_ID,
-      prNumber,
-      latestGeneration,
-      now,
-      leaseHolder,
-      leaseHolder === null ? null : now + 60_000
-    ),
-    env.DB.prepare(
-      `INSERT INTO github_review_sessions
-         (repo_id, pr_number, generation, session_id, head_sha, created_at)
-       VALUES (?, ?, 1, ?, 'sha', ?)`
-    ).bind(REVIEWED_REPO_ID, prNumber, sessionName, now),
-  ]);
-}
-
-/**
- * Claim a review generation for a fresh pull request of the reviewed repository, as the GitHub
- * bot does before it creates a review session, and return the session-create fence for it.
- */
-async function claimReviewFence() {
-  const prNumber = ++claimedPullRequests;
-  const claim = await serviceFetch("https://test.local/internal/github-reviews/claim", {
-    service: "github-bot",
-    method: "POST",
-    body: JSON.stringify({ repoId: REVIEWED_REPO_ID, prNumber }),
-  });
-  expect(claim.status).toBe(200);
-  const { generation } = await claim.json<{ generation: number }>();
-  return { repoId: REVIEWED_REPO_ID, prNumber, generation, headSha: "sha" };
 }
 
 /** The GitHub bot's own review prompt: a `github:` actor's prompt with the `github` source. */
@@ -319,11 +267,11 @@ describe("reviewer app token broker", () => {
     ).toHaveLength(1);
   });
 
-  it("rejects a repository parameter that is not owner/name", async () => {
-    const suffix = `malformed-${Date.now()}`;
+  it("rejects a request that does not name a repository", async () => {
+    const suffix = `unnamed-${Date.now()}`;
     await githubBotSession(`review-token-${suffix}`);
 
-    for (const repository of ["", "web-app", "acme/", "/web-app"]) {
+    for (const repository of [null, "", "web-app", "acme/", "/web-app"]) {
       const response = await fetchReviewToken(
         `review-token-${suffix}`,
         "sandbox-token",
@@ -332,67 +280,6 @@ describe("reviewer app token broker", () => {
       );
       expect(response.status, String(repository)).toBe(400);
     }
-  });
-
-  // A review session started by an older bot runs a submission script that predates the
-  // `repository` parameter; the fence names its repository, so it can still publish.
-  it("mints the fenced repository's token for a request that names no repository", async () => {
-    const suffix = `unnamed-${Date.now()}`;
-    const sessionName = `review-token-${suffix}`;
-    await cacheReviewerToken(`reviewer-${suffix}`, `ri-${suffix}`, "reviewer-installation-token");
-    // The fenced repository is not the primary, so the fallback cannot be the primary member.
-    await githubBotSession(sessionName, [
-      { repoOwner: "acme", repoName: "shared-config", repoId: 67890, baseBranch: "main" },
-      { repoOwner: "acme", repoName: "web-app", repoId: REVIEWED_REPO_ID, baseBranch: "main" },
-    ]);
-    const exchanges = spyOnTokenExchange();
-
-    const response = await fetchReviewToken(
-      sessionName,
-      "sandbox-token",
-      withReviewerApp(`reviewer-${suffix}`, `ri-${suffix}`),
-      null
-    );
-
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ token: "reviewer-installation-token" });
-    expect(exchanges()).toEqual([]);
-  });
-
-  // Fork-only (#1370 supersession): the lease can pass to a newer generation while the token
-  // exchange awaits GitHub, and a token minted across that hand-off must not be returned.
-  it("withholds a token minted while the lease passed to another session", async () => {
-    const suffix = `lost-mid-mint-${Date.now()}`;
-    const sessionName = `review-token-${suffix}`;
-    await githubBotSession(sessionName);
-    const actualFetch = globalThis.fetch;
-    const exchange = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
-      if (String(input) === `https://api.github.com/app/installations/ri-${suffix}/access_tokens`) {
-        // A newer generation's review takes the lease during the exchange.
-        await env.DB.prepare(
-          "UPDATE github_review_state SET lease_session_id = 'newer-review' WHERE lease_session_id = ?"
-        )
-          .bind(sessionName)
-          .run();
-        return Response.json({
-          token: "reviewer-installation-token",
-          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
-        });
-      }
-      return actualFetch(input, init);
-    });
-
-    const response = await fetchReviewToken(sessionName, "sandbox-token", {
-      ...withReviewerApp(`reviewer-${suffix}`, `ri-${suffix}`),
-      GITHUB_REVIEWER_APP_PRIVATE_KEY: await generatePkcs8PrivateKey(),
-    });
-
-    expect(
-      exchange.mock.calls.filter(([input]) => String(input).includes("/access_tokens"))
-    ).toHaveLength(1);
-    expect(response.status).toBe(403);
-    expect(response.headers.get("Cache-Control")).toContain("no-store");
-    expect(await response.text()).not.toContain("reviewer-installation-token");
   });
 
   it("refuses a repository that is not a member of the session", async () => {
@@ -428,7 +315,6 @@ describe("reviewer app token broker", () => {
     });
     await seedSandboxAuth(stub, { authToken: "sandbox-token", sandboxId: "sandbox-1" });
     await seedPrompt(stub, BOT_PROMPT);
-    await holdReviewLease(sessionName);
     const exchanges = spyOnTokenExchange();
 
     const response = await fetchReviewToken(
@@ -475,83 +361,6 @@ describe("reviewer app token broker", () => {
     expect(exchanges()).toEqual([]);
   });
 
-  // Fork-only (#1370 supersession): only the PR's latest review, holding the submission lease,
-  // gets the token, so a superseded review cannot mint one while its prompt is still processing.
-  it.each([
-    { case: "a superseded generation", latestGeneration: 2, leaseHolder: undefined },
-    { case: "a session that does not hold the lease", latestGeneration: 1, leaseHolder: null },
-    {
-      case: "a session whose lease another holder took",
-      latestGeneration: 1,
-      leaseHolder: "other",
-    },
-  ])("refuses $case", async ({ latestGeneration, leaseHolder }) => {
-    const suffix = `fence-${latestGeneration}-${String(leaseHolder)}-${Date.now()}`;
-    const sessionName = `review-token-${suffix}`;
-    await cacheReviewerToken(`reviewer-${suffix}`, `ri-${suffix}`, "reviewer-installation-token");
-    const { stub } = await initNamedSession(sessionName, {
-      spawnSource: "github-bot",
-      githubReview: true,
-    });
-    await seedSandboxAuth(stub, { authToken: "sandbox-token", sandboxId: "sandbox-1" });
-    await seedPrompt(stub, BOT_PROMPT);
-    await holdReviewLease(sessionName, { latestGeneration, leaseHolder });
-    const exchanges = spyOnTokenExchange();
-
-    const response = await fetchReviewToken(
-      sessionName,
-      "sandbox-token",
-      withReviewerApp(`reviewer-${suffix}`, `ri-${suffix}`)
-    );
-
-    expect(response.status).toBe(403);
-    expect(await response.text()).not.toContain("reviewer-installation-token");
-    expect(exchanges()).toEqual([]);
-  });
-
-  it("refuses a session member other than the repository the review is fenced to", async () => {
-    const suffix = `other-member-${Date.now()}`;
-    const sessionName = `review-token-${suffix}`;
-    await cacheReviewerToken(`reviewer-${suffix}`, `ri-${suffix}`, "reviewer-installation-token");
-    await githubBotSession(sessionName, [
-      { repoOwner: "acme", repoName: "web-app", repoId: REVIEWED_REPO_ID, baseBranch: "main" },
-      { repoOwner: "acme", repoName: "shared-config", repoId: 67890, baseBranch: "main" },
-    ]);
-    const exchanges = spyOnTokenExchange();
-
-    const response = await fetchReviewToken(
-      sessionName,
-      "sandbox-token",
-      withReviewerApp(`reviewer-${suffix}`, `ri-${suffix}`),
-      "acme/shared-config"
-    );
-
-    expect(response.status).toBe(403);
-    expect(await response.text()).not.toContain("reviewer-installation-token");
-    expect(exchanges()).toEqual([]);
-  });
-
-  // A session the previous worker created while 0101 and 0102 had already run has no
-  // github_review mark; its held fence still proves it is the GitHub bot's review.
-  it("mints for a fenced lease holder created before sessions.github_review was written", async () => {
-    const suffix = `unmarked-fenced-${Date.now()}`;
-    const sessionName = `review-token-${suffix}`;
-    await cacheReviewerToken(`reviewer-${suffix}`, `ri-${suffix}`, "reviewer-installation-token");
-    const { stub } = await initNamedSession(sessionName, { spawnSource: "github-bot" });
-    await seedSandboxAuth(stub, { authToken: "sandbox-token", sandboxId: "sandbox-1" });
-    await seedPrompt(stub, BOT_PROMPT);
-    await holdReviewLease(sessionName);
-
-    const response = await fetchReviewToken(
-      sessionName,
-      "sandbox-token",
-      withReviewerApp(`reviewer-${suffix}`, `ri-${suffix}`)
-    );
-
-    expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ token: "reviewer-installation-token" });
-  });
-
   it("answers 404 when the deployment runs no reviewer App", async () => {
     const sessionName = `review-token-unconfigured-${Date.now()}`;
     const { stub } = await initNamedSession(sessionName);
@@ -589,21 +398,19 @@ describe("reviewer app token broker", () => {
     expect(await response.text()).not.toContain("reviewer-installation-token");
   });
 
-  // The GitHub bot fences the sessions it starts for a review request ("review") or
-  // auto-review ("auto_review") with githubReview, the review's generation fence; a PR
-  // comment ("comment") or a review-thread mention ("review_comment") session carries none.
-  // Each case is created through the bot's own service-authenticated session API, as
-  // production creates it.
+  // The GitHub bot marks the sessions it starts for a review request ("review") or
+  // auto-review ("auto_review") with githubReview; a PR comment ("comment") or a
+  // review-thread mention ("review_comment") session is unmarked. Each case is created
+  // through the bot's own service-authenticated session API, as production creates it.
   it.each([
-    { action: "review", fenced: true, status: 200 },
-    { action: "auto_review", fenced: true, status: 200 },
-    { action: "comment", fenced: false, status: 403 },
-    { action: "review_comment", fenced: false, status: 403 },
+    { action: "review", githubReview: true, status: 200 },
+    { action: "auto_review", githubReview: true, status: 200 },
+    { action: "comment", githubReview: false, status: 403 },
+    { action: "review_comment", githubReview: false, status: 403 },
   ])(
     "answers $status to a $action session the GitHub bot created through the session API",
-    async ({ action, fenced, status }) => {
+    async ({ action, githubReview, status }) => {
       const suffix = `created-${action}-${Date.now()}`;
-      const githubReview = fenced ? await claimReviewFence() : undefined;
       await cacheReviewerToken(`reviewer-${suffix}`, `ri-${suffix}`, "reviewer-installation-token");
       vi.spyOn(GitHubSourceControlProvider.prototype, "checkRepositoryAccess").mockResolvedValue({
         repoId: REVIEWED_REPO_ID,
@@ -625,22 +432,9 @@ describe("reviewer app token broker", () => {
       });
       expect(created.status).toBe(201);
       const { sessionId } = await created.json<{ sessionId: string }>();
-      expect(await new SessionIndexStore(env.DB).isGitHubReview(sessionId)).toBe(fenced);
       const stub = env.SESSION.get(env.SESSION.idFromName(sessionId));
       await seedSandboxAuth(stub, { authToken: "sandbox-token", sandboxId: "sandbox-1" });
       await seedPrompt(stub, BOT_PROMPT);
-      if (fenced) {
-        // The submission script takes the PR's lease before it fetches the token.
-        const lease = await routeRequest(
-          new Request(`http://localhost/sessions/${sessionId}/review-ownership`, {
-            method: "POST",
-            headers: { Authorization: "Bearer sandbox-token" },
-          }),
-          env,
-          createExecutionContext()
-        );
-        expect(lease.status).toBe(204);
-      }
       const exchanges = spyOnTokenExchange();
 
       const response = await fetchReviewToken(
@@ -660,7 +454,7 @@ describe("reviewer app token broker", () => {
     }
   );
 
-  it("refuses the review marker from any caller but the GitHub bot", async () => {
+  it("ignores the review marker from any caller but the GitHub bot", async () => {
     const userId = "22222222222222222222222222222222";
     await seedActiveUser(userId);
     await new UserStore(env.DB).createIdentity({
@@ -683,15 +477,13 @@ describe("reviewer app token broker", () => {
         model: TEST_MODELS.default,
         repoOwner: "acme",
         repoName: "web-app",
-        githubReview: await claimReviewFence(),
+        githubReview: true,
       }),
     });
+    expect(created.status).toBe(201);
+    const { sessionId } = await created.json<{ sessionId: string }>();
 
-    expect(created.status).toBe(403);
-    const sessions = await env.DB.prepare("SELECT id FROM sessions WHERE title = ?")
-      .bind("Linear: issue")
-      .all<{ id: string }>();
-    expect(sessions.results).toEqual([]);
+    expect(await new SessionIndexStore(env.DB).isGitHubReview(sessionId)).toBe(false);
   });
 
   it("does not let a session created without the review marker mint the token", async () => {

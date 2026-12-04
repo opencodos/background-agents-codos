@@ -15,7 +15,7 @@
     "@open-inspect/control-plane": "file:../control-plane",
     "@open-inspect/shared": "file:../shared",
     "dotenv": "^18.0.10",
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.1"
   },
   "devDependencies": {
     "@playwright/test": "1.65.1",

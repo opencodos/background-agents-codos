@@ -1652,13 +1652,13 @@ describe("Scheduler", () => {
       expect(mockSessionStoreCreate).not.toHaveBeenCalled();
     });
 
-    it("auto-pauses after 5 consecutive failures", async () => {
+    it("auto-pauses after 3 consecutive failures", async () => {
       mockStore.getOverdueAutomations.mockResolvedValue([sampleAutomation]);
       selectRepositories("auto-1", [repositoryRow("auto-1")]);
       mockStore.getInvocationRunAggregate.mockResolvedValue(
         aggregate({ active: 0, failed: 1, completed: 0 })
       );
-      mockStore.incrementConsecutiveFailures.mockResolvedValue(5);
+      mockStore.incrementConsecutiveFailures.mockResolvedValue(3);
 
       const failingStub = {
         fetch: vi.fn().mockRejectedValue(new Error("Session init failed")),
@@ -1672,13 +1672,13 @@ describe("Scheduler", () => {
       expect(mockStore.autoPause).toHaveBeenCalledWith("auto-1");
     });
 
-    it("does not auto-pause at fewer than 5 failures", async () => {
+    it("does not auto-pause at fewer than 3 failures", async () => {
       mockStore.getOverdueAutomations.mockResolvedValue([sampleAutomation]);
       selectRepositories("auto-1", [repositoryRow("auto-1")]);
       mockStore.getInvocationRunAggregate.mockResolvedValue(
         aggregate({ active: 0, failed: 1, completed: 0 })
       );
-      mockStore.incrementConsecutiveFailures.mockResolvedValue(4);
+      mockStore.incrementConsecutiveFailures.mockResolvedValue(2);
 
       const failingStub = {
         fetch: vi.fn().mockRejectedValue(new Error("fail")),
@@ -1955,7 +1955,7 @@ describe("Scheduler", () => {
       mockStore.getInvocationRunAggregate.mockResolvedValue(
         aggregate({ total: 1, active: 0, failed: 1 })
       );
-      mockStore.incrementConsecutiveFailures.mockResolvedValue(5);
+      mockStore.incrementConsecutiveFailures.mockResolvedValue(3);
 
       const scheduler = createScheduler();
       const warnSpy = vi.spyOn(schedulerLogger(), "warn").mockImplementation(() => {});
@@ -1971,7 +1971,7 @@ describe("Scheduler", () => {
       expect(autoPauseCall![1]).toMatchObject({
         event: "scheduler.auto_pause",
         automation_id: "auto-1",
-        consecutive_failures: 5,
+        consecutive_failures: 3,
       });
     });
 
@@ -1996,7 +1996,7 @@ describe("Scheduler", () => {
       mockStore.getInvocationRunAggregate.mockResolvedValue(
         aggregate({ total: 1, active: 0, failed: 1 })
       );
-      mockStore.incrementConsecutiveFailures.mockResolvedValue(5);
+      mockStore.incrementConsecutiveFailures.mockResolvedValue(3);
       mockStore.autoPause.mockImplementation(async (automationId: string) => {
         if (automationId === "auto-1") {
           throw new Error("D1 auto-pause timeout");

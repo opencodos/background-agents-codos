@@ -1,6 +1,6 @@
 import type {
   Env,
-  PullRequestReviewTriggerPayload,
+  PullRequestOpenedPayload,
   ReviewRequestedPayload,
   IssueCommentPayload,
   ReviewCommentPayload,
@@ -11,7 +11,6 @@ import { requestedReviewerPayloadSchema } from "./payload-schemas";
 import { containsBotMention, stripBotMention } from "./github-mention";
 import { parseInlinePromptFlags } from "@open-inspect/shared/inline-prompt-flags";
 import { startSession, type HandlerResult } from "./session-startup";
-import { reviewPromptFields } from "./review-start";
 
 export type { HandlerResult } from "./session-startup";
 
@@ -48,6 +47,23 @@ export function isReviewRequestedForBot(
   return isReviewRequestLogin(parsed.data.requested_reviewer?.login, acceptedLogins);
 }
 
+/**
+ * The code-review prompt fields that follow from the account whose token submits the review: the
+ * reviewer App when one is configured, otherwise the webhook App. `isSelfReview` holds when GitHub
+ * would refuse that account's approval as the PR's author; `hasReviewerApp` makes the prompt fetch
+ * the reviewer App's token before the review POST.
+ */
+function reviewIdentityFields(
+  env: Pick<Env, "GITHUB_BOT_USERNAME" | "GITHUB_REVIEWER_USERNAME">,
+  author: string
+): { isSelfReview: boolean; hasReviewerApp: boolean } {
+  const reviewerLogin = env.GITHUB_REVIEWER_USERNAME?.trim();
+  return {
+    isSelfReview: isBotLogin(author, reviewerLogin || env.GITHUB_BOT_USERNAME),
+    hasReviewerApp: Boolean(reviewerLogin),
+  };
+}
+
 export async function handleReviewRequested(
   env: Env,
   log: Logger,
@@ -71,8 +87,8 @@ export async function handleReviewRequested(
     title: `GitHub: Review PR #${pr.number}`,
     action: "review",
     reactionPath: `issues/${pr.number}`,
-    review: { headSha: pr.head.sha },
-    buildPrompt: (config, review) =>
+    headSha: pr.head.sha,
+    buildPrompt: (config) =>
       buildCodeReviewPrompt({
         owner: repo.owner.login,
         repo: repo.name,
@@ -84,15 +100,15 @@ export async function handleReviewRequested(
         head: pr.head.ref,
         isPublic: !repo.private,
         codeReviewInstructions: config.codeReviewInstructions,
-        ...reviewPromptFields(env, pr.user.login, review),
+        ...reviewIdentityFields(env, pr.user.login),
       }),
   });
 }
 
-export async function handlePullRequestReviewTrigger(
+export async function handlePullRequestOpened(
   env: Env,
   log: Logger,
-  payload: PullRequestReviewTriggerPayload,
+  payload: PullRequestOpenedPayload,
   traceId: string
 ): Promise<HandlerResult> {
   const { pull_request: pr, repository: repo, sender } = payload;
@@ -109,8 +125,8 @@ export async function handlePullRequestReviewTrigger(
     title: `GitHub: Review PR #${pr.number}`,
     action: "auto_review",
     reactionPath: `issues/${pr.number}`,
-    review: { headSha: pr.head.sha, trigger: payload.action },
-    buildPrompt: (config, review) =>
+    headSha: pr.head.sha,
+    buildPrompt: (config) =>
       buildCodeReviewPrompt({
         owner: repo.owner.login,
         repo: repo.name,
@@ -122,7 +138,7 @@ export async function handlePullRequestReviewTrigger(
         head: pr.head.ref,
         isPublic: !repo.private,
         codeReviewInstructions: config.codeReviewInstructions,
-        ...reviewPromptFields(env, pr.user.login, review),
+        ...reviewIdentityFields(env, pr.user.login),
       }),
   });
 }

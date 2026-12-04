@@ -28,6 +28,7 @@ export async function cleanD1Tables(): Promise<void> {
     DELETE FROM session_read_states;
     DELETE FROM session_pull_requests;
     DELETE FROM session_usage_daily;
+    DELETE FROM session_failed_turns;
     DELETE FROM session_repositories;
     DELETE FROM child_admission_leases;
     DELETE FROM session_skill_revisions;
@@ -67,8 +68,6 @@ export async function cleanD1Tables(): Promise<void> {
     DELETE FROM role_permissions WHERE role_id IN (SELECT id FROM roles WHERE is_system = 0);
     DELETE FROM roles WHERE is_system = 0;
     DELETE FROM user_identities;
-    DELETE FROM github_review_sessions;
-    DELETE FROM github_review_state;
     DELETE FROM oauth_authorization_codes;
     DELETE FROM personal_access_token_permissions;
     DELETE FROM personal_access_tokens;

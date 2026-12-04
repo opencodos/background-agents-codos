@@ -8,16 +8,35 @@ import { z } from "zod";
 import { signedControlPlaneFetch } from "./internal-auth";
 import type { Env } from "./types";
 import type { SessionTargetFields } from "./session-target";
-import type { GitHubReviewFence } from "./review-start";
 
 const sessionCreationErrorSchema = z.object({ code: z.string() });
+const promptErrorSchema = z.object({ code: z.string() });
+
+/** A refused prompt POST. `code` is the control plane's machine-readable reason, when it gave one. */
+export class PromptDeliveryError extends Error {
+  readonly status: number;
+  readonly code: string | undefined;
+
+  constructor(status: number, body: string) {
+    super(`Prompt delivery failed: ${status} ${body}`);
+    this.name = "PromptDeliveryError";
+    this.status = status;
+    this.code = readPromptErrorCode(body);
+  }
+}
+
+function readPromptErrorCode(body: string): string | undefined {
+  try {
+    const parsed = promptErrorSchema.safeParse(JSON.parse(body));
+    return parsed.success ? parsed.data.code : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export type SessionCreationResult =
   | { ok: true; sessionId: string }
   | { ok: false; status: number; code: string | undefined; body: string };
-
-/** The control plane answered a prompt with a 4xx: the prompt was definitely not accepted. */
-export class PromptRejectedError extends Error {}
 
 export async function createSession(
   env: Env,
@@ -32,11 +51,8 @@ export async function createSession(
     scmLogin: string;
     scmUserId: string;
     scmAvatarUrl: string;
-    /**
-     * A PR review's generation fence. Only review sessions carry one, and only they may mint the
-     * reviewer App's token.
-     */
-    githubReview?: GitHubReviewFence;
+    /** The session submits a PR review, so it may mint the reviewer App's token. */
+    githubReview: boolean;
   }
 ): Promise<SessionCreationResult> {
   const body: Record<string, unknown> = {
@@ -86,13 +102,18 @@ export async function sendPrompt(
   env: Env,
   traceId: string,
   sessionId: string,
-  params: { content: string; authorId: string; callbackContext?: GitHubReviewCallbackContext }
+  params: {
+    content: string;
+    authorId: string;
+    /** The review's commit status, for the control plane to replace when the prompt ends. */
+    callbackContext?: GitHubReviewCallbackContext;
+  }
 ): Promise<string> {
   const url = `https://internal/sessions/${sessionId}/prompt`;
   const bodyText = JSON.stringify({
     content: params.content,
     source: "github",
-    callbackContext: params.callbackContext,
+    ...(params.callbackContext ? { callbackContext: params.callbackContext } : {}),
   });
   const response = await signedControlPlaneFetch(env, {
     method: "POST",
@@ -103,10 +124,7 @@ export async function sendPrompt(
   });
   if (!response.ok) {
     const body = await response.text();
-    const message = `Prompt delivery failed: ${response.status} ${body}`;
-    throw response.status >= 400 && response.status < 500
-      ? new PromptRejectedError(message)
-      : new Error(message);
+    throw new PromptDeliveryError(response.status, body);
   }
   const result = sendPromptResponseSchema.safeParse(await response.json());
   if (!result.success) {

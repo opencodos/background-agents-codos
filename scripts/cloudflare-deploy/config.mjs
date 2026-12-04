@@ -863,8 +863,6 @@ export function planWorkers(s, resources) {
       services: [
         ...(s.enableSlackBot ? serviceBinding(s, "SLACK_BOT", n.slackBot) : []),
         ...(s.enableLinearBot ? serviceBinding(s, "LINEAR_BOT", n.linearBot) : []),
-        // Review completion callbacks (fork-only review supersession).
-        ...(s.enableGithubBot ? serviceBinding(s, "GITHUB_BOT", n.githubBot) : []),
       ],
       durable_objects: { bindings: [{ name: "SESSION", class_name: "SessionDO" }] },
       migrations: controlPlaneMigrations(resources.controlPlaneMigrationTag),
@@ -926,6 +924,7 @@ export function planWorkers(s, resources) {
         services: serviceBinding(s, "CONTROL_PLANE", n.controlPlane),
         queues: { producers: [{ binding: "AUTOFIX_QUEUE", queue: n.queues.githubAutofix }] },
         vars: {
+          WEB_APP_URL: u.webAppUrl,
           DEPLOYMENT_NAME: s.deploymentName,
           APP_NAME: s.appName,
           DEFAULT_MODEL: s.githubBotDefaultModel,

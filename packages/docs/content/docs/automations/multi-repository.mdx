@@ -63,7 +63,7 @@ Duplicate repositories in the selection are rejected on save rather than silentl
 
 A single-repository firing renders as a flat row. A multi-repository firing renders as one expandable row summarizing its targets, for example "10 repositories" followed by "8 completed, 1 failed, 1 running" and the total duration. Expand the row to see each repository with its own status badge, branch, duration, session title, failure reason if any, and **View session** link.
 
-Session titles and links are available only when you can read the linked session. Otherwise its session ID, title, and artifact summary are redacted from history responses; automation read access does not grant session access.
+Session titles and links are available only when you can read the linked session. Otherwise its session ID, title, artifact summary, and cost are redacted from history responses; automation read access does not grant session access.
 
 The row's status is derived from its children:
 
@@ -77,7 +77,7 @@ The row's status is derived from its children:
 
 ## Auto-pause counting
 
-Multi-repository firings count toward the same five-strike [auto-pause](/automations#auto-pause-after-failures) as single-repository ones, with these rules for multiple targets:
+Multi-repository firings count toward the same three-strike [auto-pause](/automations#auto-pause-after-failures) as single-repository ones, with these rules for multiple targets:
 
 - A firing with **any** failed repository counts as one failure. A weekly sweep that fails the same repository every week is still broken.
 - The failure is counted when the first repository fails, not when the last one finishes.

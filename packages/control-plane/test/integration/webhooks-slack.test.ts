@@ -5,7 +5,6 @@ import { AutomationStore, type AutomationRow } from "../../src/db/automation-sto
 import { SlackChannelStore } from "../../src/db/slack-channel-store";
 import { cleanD1Tables } from "./cleanup";
 import { serviceFetch, sqlDatabase } from "./helpers";
-import { DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS } from "@open-inspect/shared/types/automations";
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -43,7 +42,6 @@ function makeSlackAutomation(overrides?: Partial<AutomationRow>): AutomationRow 
     model: TEST_MODELS.default,
     reasoning_effort: null,
     enabled: 1,
-    max_concurrent_runs: DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS,
     next_run_at: null,
     consecutive_failures: 0,
     created_by: AUTOMATION_OWNER_ID,

@@ -1,7 +1,6 @@
 import { TEST_MODELS } from "@open-inspect/shared/models";
 /** Row builders shared by the automation invocation integration suites. */
 
-import { DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS } from "@open-inspect/shared/types/automations";
 import type {
   AutomationInvocationRow,
   AutomationRow,
@@ -23,7 +22,6 @@ export function makeAutomation(overrides?: Partial<AutomationRow>): AutomationRo
     model: TEST_MODELS.default,
     reasoning_effort: null,
     enabled: 1,
-    max_concurrent_runs: DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS,
     next_run_at: now + 86_400_000,
     consecutive_failures: 0,
     created_by: "user-1",

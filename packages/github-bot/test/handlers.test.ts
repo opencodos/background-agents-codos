@@ -1,8 +1,8 @@
 import { TEST_MODELS } from "@open-inspect/shared/models";
-import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type {
   Env,
-  PullRequestReviewTriggerPayload,
+  PullRequestOpenedPayload,
   ReviewRequestedPayload,
   IssueCommentPayload,
   ReviewCommentPayload,
@@ -14,14 +14,10 @@ import type * as GitHubAuth from "../src/github-auth";
 vi.mock("../src/github-auth", async (importOriginal) => ({
   ...(await importOriginal<typeof GitHubAuth>()),
   generateInstallationToken: vi.fn().mockResolvedValue("test-installation-token"),
-  postCommitStatus: vi.fn().mockResolvedValue({ ok: true }),
   postReaction: vi.fn().mockResolvedValue(true),
   checkSenderPermission: vi.fn().mockResolvedValue({ hasPermission: true }),
-  getPullRequestSnapshot: vi
-    .fn()
-    .mockResolvedValue({ ok: true, headSha: "abc123", state: "open", draft: false }),
-  getReviewStatusState: vi.fn().mockResolvedValue({ ok: true, state: "pending" }),
-  getPullRequestApproval: vi.fn().mockResolvedValue({ ok: true, approved: false }),
+  postCommitStatus: vi.fn().mockResolvedValue(201),
+  readLatestCommitStatus: vi.fn().mockResolvedValue(null),
 }));
 
 vi.mock("../src/utils/integration-config", () => ({
@@ -49,7 +45,7 @@ const defaultConfig: ResolvedGitHubConfig = {
 };
 
 import {
-  handlePullRequestReviewTrigger,
+  handlePullRequestOpened,
   handleReviewRequested,
   handleIssueComment,
   handleReviewComment,
@@ -58,12 +54,10 @@ import {
 } from "../src/handlers";
 import {
   generateInstallationToken,
-  postCommitStatus,
   postReaction,
   checkSenderPermission,
-  getPullRequestSnapshot,
-  getPullRequestApproval,
-  getReviewStatusState,
+  postCommitStatus,
+  readLatestCommitStatus,
 } from "../src/github-auth";
 import { reviewCommentPayloadSchema } from "../src/payload-schemas";
 import { getGitHubConfig } from "../src/utils/integration-config";
@@ -78,67 +72,13 @@ function createMockLogger(): Logger {
   };
 }
 
-const CLOSE_OUT_URL = "https://internal/internal/github-reviews/close-out";
-const FINALIZE_URL = "https://internal/internal/github-reviews/close-out/finalize";
-const START_MARKER_URL = "https://internal/internal/github-reviews/start-marker";
-const START_MARKER_RELEASE_URL = "https://internal/internal/github-reviews/start-marker/release";
-
-/** JSON bodies of every control-plane call to `url`, in call order. */
-function controlPlaneBodies(cpFetch: Mock, url: string): unknown[] {
-  return cpFetch.mock.calls
-    .filter(([calledUrl]: [string]) => calledUrl === url)
-    .map(([, init]: [string, { body: string }]) => JSON.parse(init.body));
-}
-
-/**
- * Default responses for the review-supersession claim/sweep/close-out routes.
- * Shared by every custom control-plane fetch mock below so new-session
- * fencing never derails a test whose focus is elsewhere.
- */
-function defaultReviewSupersessionResponse(url: string): Response | null {
-  if (url === "https://internal/internal/github-reviews/claim") {
-    return new Response(JSON.stringify({ generation: 1 }), { status: 200 });
-  }
-  if (url === "https://internal/internal/github-reviews/release-claim") {
-    return new Response(JSON.stringify({ released: true }), { status: 200 });
-  }
-  if (url === "https://internal/internal/github-reviews/sweep") {
-    return new Response(
-      JSON.stringify({ cancelledSessionIds: [], deferredSessionIds: [], failedSessionIds: [] }),
-      { status: 200 }
-    );
-  }
-  if (url === START_MARKER_URL) {
-    return Response.json({
-      grantId: "start-marker:session-123:grant-1",
-      leaseExpiresInMs: 30_000,
-    });
-  }
-  if (url === START_MARKER_RELEASE_URL) return new Response(null, { status: 204 });
-  if (url === CLOSE_OUT_URL) {
-    return Response.json({
-      outcome: "granted",
-      owner: "acme",
-      repo: "widgets",
-      prNumber: 42,
-      headSha: "abc123",
-      description: "Review failed to start",
-      superseded: false,
-      leaseExpiresInMs: 120_000,
-      grantId: "close-out:session-123:grant-1",
-    });
-  }
-  if (url === FINALIZE_URL) return new Response(null, { status: 204 });
-  return null;
-}
+const SUPERSEDE_URL = "https://internal/github/reviews/supersede";
 
 function createMockEnv(): Env {
   const controlPlaneFetch = vi.fn().mockImplementation((url: string) => {
     if (url.startsWith("https://internal/github/route?")) {
       return Promise.resolve(Response.json({ teamId: null, via: "workspace" }));
     }
-    const supersession = defaultReviewSupersessionResponse(url);
-    if (supersession) return Promise.resolve(supersession);
     if (/\/repos\/[^/]+\/[^/]+\/metadata$/.test(url)) {
       return Promise.resolve(
         new Response(JSON.stringify({ repo: "acme/widgets", metadata: null }), { status: 200 })
@@ -154,6 +94,11 @@ function createMockEnv(): Env {
         new Response(JSON.stringify({ sessionId: "session-123", status: "created" }), {
           status: 200,
         })
+      );
+    }
+    if (url === SUPERSEDE_URL) {
+      return Promise.resolve(
+        Response.json({ cancelledSessionIds: [], cancelPendingSessionIds: [] })
       );
     }
     if (/\/sessions\/.+\/prompt$/.test(url)) {
@@ -213,7 +158,7 @@ function promptSendBody(cpFetch: ReturnType<typeof vi.fn>) {
   return findCallBody(cpFetch, /\/sessions\/.+\/prompt$/);
 }
 
-const pullRequestReviewTriggerPayload: PullRequestReviewTriggerPayload = {
+const pullRequestOpenedPayload: PullRequestOpenedPayload = {
   action: "opened",
   pull_request: {
     number: 42,
@@ -282,17 +227,10 @@ const reviewCommentPayload: ReviewCommentPayload = {
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(generateInstallationToken).mockResolvedValue("test-installation-token");
-  vi.mocked(postCommitStatus).mockResolvedValue({ ok: true });
   vi.mocked(postReaction).mockResolvedValue(true);
   vi.mocked(checkSenderPermission).mockResolvedValue({ hasPermission: true });
-  vi.mocked(getPullRequestSnapshot).mockResolvedValue({
-    ok: true,
-    headSha: "abc123",
-    state: "open",
-    draft: false,
-  });
-  vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: false });
-  vi.mocked(getReviewStatusState).mockResolvedValue({ ok: true, state: "pending" });
+  vi.mocked(postCommitStatus).mockResolvedValue(201);
+  vi.mocked(readLatestCommitStatus).mockResolvedValue(null);
   vi.mocked(getGitHubConfig).mockResolvedValue({ ...defaultConfig });
 });
 
@@ -423,12 +361,7 @@ describe("GitHub routing", () => {
 
   it("keeps auto-review workspace-level without a routing lookup", async () => {
     const env = createMockEnv();
-    await handlePullRequestReviewTrigger(
-      env,
-      createMockLogger(),
-      pullRequestReviewTriggerPayload,
-      "trace-auto"
-    );
+    await handlePullRequestOpened(env, createMockLogger(), pullRequestOpenedPayload, "trace-auto");
 
     const cpFetch = getControlPlaneFetch(env);
     expect(cpFetch.mock.calls.some(([url]) => String(url).includes("/github/route?"))).toBe(false);
@@ -444,12 +377,7 @@ describe("GitHub routing", () => {
     const env = createMockEnv();
     mockControlPlaneResponse(env, /\/github\/route\?/, respond);
     expect(
-      await handlePullRequestReviewTrigger(
-        env,
-        createMockLogger(),
-        pullRequestReviewTriggerPayload,
-        "trace-auto"
-      )
+      await handlePullRequestOpened(env, createMockLogger(), pullRequestOpenedPayload, "trace-auto")
     ).toMatchObject({ outcome: "processed", handler_action: "auto_review" });
     const cpFetch = getControlPlaneFetch(env);
     expect(cpFetch.mock.calls.some(([url]) => String(url).includes("/github/route?"))).toBe(false);
@@ -463,7 +391,7 @@ describe.each([
   {
     name: "auto-review",
     run: (env: Env, log: Logger) =>
-      handlePullRequestReviewTrigger(env, log, pullRequestReviewTriggerPayload, "trace-denial"),
+      handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-denial"),
   },
 ])("session creation refusals: $name", ({ run }) => {
   it.each([
@@ -805,45 +733,12 @@ describe.each([
   });
 });
 
-describe("handlePullRequestReviewTrigger", () => {
-  it("leaves a replaced head's status to that review's own close-out", async () => {
-    // The replaced head's review is closed out under the submission lease, through its fence
-    // row: the handler writes nothing to that commit, and names the repository so the sweep can
-    // record the close-out.
+describe("handlePullRequestOpened", () => {
+  it("creates session, posts reaction, and sends code review prompt", async () => {
     const env = createMockEnv();
     const log = createMockLogger();
-    const payload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "synchronize",
-      before: "oldsha1",
-    } as PullRequestReviewTriggerPayload;
 
-    await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(
-      vi.mocked(postCommitStatus).mock.calls.filter(([, , , sha]) => sha === "oldsha1")
-    ).toEqual([]);
-    const sweepCalls = getControlPlaneFetch(env).mock.calls.filter(
-      ([url]: [string]) => url === "https://internal/internal/github-reviews/sweep"
-    );
-    expect(JSON.parse(sweepCalls[0][1].body)).toEqual({
-      repoId: 99,
-      prNumber: 42,
-      generation: 1,
-      owner: "acme",
-      repo: "widgets",
-    });
-  });
-
-  it("posts a pending status for the synchronized head and starts a review", async () => {
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "synchronize",
-    };
-
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
+    const result = await handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-0");
 
     expect(result).toEqual({
       outcome: "processed",
@@ -852,18 +747,6 @@ describe("handlePullRequestReviewTrigger", () => {
       handler_action: "auto_review",
     });
     expect(generateInstallationToken).toHaveBeenCalled();
-    expect(postCommitStatus).toHaveBeenCalledWith(
-      "test-installation-token",
-      "acme",
-      "widgets",
-      "abc123",
-      {
-        state: "pending",
-        context: "open-inspect",
-        description: "Review in progress",
-      },
-      "Open-Inspect"
-    );
     expect(postReaction).toHaveBeenCalledWith(
       "test-installation-token",
       "https://api.github.com/repos/acme/widgets/issues/42/reactions",
@@ -872,21 +755,14 @@ describe("handlePullRequestReviewTrigger", () => {
     );
 
     const cpFetch = getControlPlaneFetch(env);
+    expect(cpFetch).toHaveBeenCalledTimes(4);
+
     const sessionBody = sessionCreateBody(cpFetch);
     expect(sessionBody.repoOwner).toBe("acme");
     expect(sessionBody.repoName).toBe("widgets");
     expect(sessionBody.title).toContain("Review PR #42");
     expect(sessionBody.scmLogin).toBe("alice");
     expect(sessionBody.scmAvatarUrl).toBe("https://avatars.githubusercontent.com/u/1001");
-    // The repository its status lives on, so a review that never starts can still be closed out.
-    expect(sessionBody.githubReview).toEqual({
-      repoId: 99,
-      prNumber: 42,
-      generation: 1,
-      headSha: "abc123",
-      owner: "acme",
-      repo: "widgets",
-    });
     // Identity travels via the signed actor assertion, never the body.
     expect(sessionBody).not.toHaveProperty("scmUserId");
     expect(sessionBody).not.toHaveProperty("spawnSource");
@@ -895,49 +771,11 @@ describe("handlePullRequestReviewTrigger", () => {
     expect(promptBody.source).toBe("github");
     expect(promptBody).not.toHaveProperty("authorId");
     expect(promptBody.content).toContain("Pull Request #42");
-    expect(promptBody.content).toContain("repos/acme/widgets/statuses/abc123");
-    expect(promptBody.content).toContain('-f target_url="$review_url"');
-    // The review's end comes back to the bot, naming the commit its pending status sits on.
-    expect(promptBody.callbackContext).toEqual({
-      source: "github",
-      owner: "acme",
-      repo: "widgets",
-      prNumber: 42,
-      headSha: "abc123",
-    });
 
     expect(log.info).toHaveBeenCalledWith(
       "session.created",
       expect.objectContaining({ action: "auto_review" })
     );
-  });
-
-  it("continues the review and logs why the installation cannot post statuses", async () => {
-    vi.mocked(postCommitStatus).mockResolvedValue({
-      ok: false,
-      status: 403,
-      error: "GitHub API returned 403",
-    });
-    const env = createMockEnv();
-    const log = createMockLogger();
-
-    const result = await handlePullRequestReviewTrigger(
-      env,
-      log,
-      pullRequestReviewTriggerPayload,
-      "trace-permission-pending"
-    );
-
-    expect(result.outcome).toBe("processed");
-    expect(log.warn).toHaveBeenCalledWith("review_status.failed", {
-      trace_id: "trace-permission-pending",
-      repo: "acme/widgets",
-      pull_number: 42,
-      head_sha: "abc123",
-      state: "pending",
-      github_status: 403,
-      error: "GitHub API returned 403",
-    });
   });
 
   it("rejects a malformed session creation response before sending a prompt", async () => {
@@ -947,8 +785,6 @@ describe("handlePullRequestReviewTrigger", () => {
       if (url.startsWith("https://internal/github/route?")) {
         return Promise.resolve(Response.json({ teamId: null, via: "workspace" }));
       }
-      const supersession = defaultReviewSupersessionResponse(url);
-      if (supersession) return Promise.resolve(supersession);
       if (url === "https://internal/sessions") {
         return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
       }
@@ -962,166 +798,21 @@ describe("handlePullRequestReviewTrigger", () => {
     const log = createMockLogger();
 
     await expect(
-      handlePullRequestReviewTrigger(env, log, pullRequestReviewTriggerPayload, "trace-0")
+      handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-0")
     ).rejects.toThrow("Session creation failed: invalid response");
 
-    // The claim bumped the fence but no session carries it, so the handler
-    // must release it — conditionally, on exactly the generation it claimed —
-    // before rethrowing. Without this a review still running on the previous
-    // generation would be permanently locked out of submitting.
-    const releaseCalls = cpFetch.mock.calls.filter(
-      ([url]: [string]) => url === "https://internal/internal/github-reviews/release-claim"
-    );
-    expect(releaseCalls).toHaveLength(1);
-    expect(JSON.parse(releaseCalls[0][1].body)).toEqual({
-      repoId: 99,
-      prNumber: 42,
-      generation: 1,
-    });
-    // No sweep ran: the superseding session never existed.
-    expect(
-      cpFetch.mock.calls.filter(
-        ([url]: [string]) => url === "https://internal/internal/github-reviews/sweep"
-      )
-    ).toHaveLength(0);
-    expect(postCommitStatus).not.toHaveBeenCalled();
-  });
-
-  it("closes out through the lease when the control plane rejects the prompt", async () => {
-    const env = createMockEnv();
-    const cpFetch = getControlPlaneFetch(env);
-    cpFetch.mockImplementation((url: string) => {
-      const supersession = defaultReviewSupersessionResponse(url);
-      if (supersession) return Promise.resolve(supersession);
-      if (/\/repos\/[^/]+\/[^/]+\/metadata$/.test(url)) {
-        return Promise.resolve(
-          new Response(JSON.stringify({ repo: "acme/widgets", metadata: null }), { status: 200 })
-        );
-      }
-      if (url === "https://internal/sessions") {
-        return Promise.resolve(
-          new Response(JSON.stringify({ sessionId: "session-123", status: "created" }), {
-            status: 200,
-          })
-        );
-      }
-      if (/\/sessions\/.+\/prompt$/.test(url)) {
-        return Promise.resolve(new Response("Not promptable", { status: 409 }));
-      }
-      return Promise.resolve(new Response("Not found", { status: 404 }));
-    });
-
-    await expect(
-      handlePullRequestReviewTrigger(
-        env,
-        createMockLogger(),
-        pullRequestReviewTriggerPayload,
-        "trace-prompt-failed"
-      )
-    ).rejects.toThrow("Prompt delivery failed: 409 Not promptable");
-
-    expect(controlPlaneBodies(cpFetch, CLOSE_OUT_URL)).toEqual([
-      {
-        sessionId: "session-123",
-        request: { owner: "acme", repo: "widgets", description: "Review failed to start" },
-      },
-    ]);
-    expect(postCommitStatus).toHaveBeenLastCalledWith(
-      "test-installation-token",
-      "acme",
-      "widgets",
-      "abc123",
-      {
-        state: "error",
-        context: "open-inspect",
-        description: "Review failed to start",
-      },
-      "Open-Inspect"
-    );
-    expect(controlPlaneBodies(cpFetch, FINALIZE_URL)).toEqual([
-      { sessionId: "session-123", grantId: "close-out:session-123:grant-1", outcome: "done" },
-    ]);
-  });
-
-  it.each([
-    ["an error response", () => Promise.resolve(new Response("Unavailable", { status: 503 }))],
-    ["a transport failure", () => Promise.reject(new Error("connection reset"))],
-  ])(
-    "leaves a prompt delivery lost to %s to the reaper, recording nothing",
-    async (_name, send) => {
-      // F8: the prompt may have arrived; closing it out here would fence out a live review.
-      const env = createMockEnv();
-      const cpFetch = getControlPlaneFetch(env);
-      cpFetch.mockImplementation((url: string) => {
-        const supersession = defaultReviewSupersessionResponse(url);
-        if (supersession) return Promise.resolve(supersession);
-        if (url === "https://internal/sessions") {
-          return Promise.resolve(Response.json({ sessionId: "session-123", status: "created" }));
-        }
-        if (/\/sessions\/.+\/prompt$/.test(url)) return send();
-        return Promise.resolve(Response.json({ repo: "acme/widgets", metadata: null }));
-      });
-
-      await expect(
-        handlePullRequestReviewTrigger(
-          env,
-          createMockLogger(),
-          pullRequestReviewTriggerPayload,
-          "trace-prompt-lost"
-        )
-      ).rejects.toThrow();
-
-      expect(controlPlaneBodies(cpFetch, CLOSE_OUT_URL)).toEqual([]);
-      const errorStatuses = vi
-        .mocked(postCommitStatus)
-        .mock.calls.filter(([, , , , status]) => status.state === "error");
-      expect(errorStatuses).toEqual([]);
-    }
-  );
-
-  it("writes no error status for a rejected prompt the close-out defers", async () => {
-    const env = createMockEnv();
-    const cpFetch = getControlPlaneFetch(env);
-    cpFetch.mockImplementation((url: string) => {
-      if (url === CLOSE_OUT_URL) {
-        return Promise.resolve(Response.json({ outcome: "deferred" }, { status: 202 }));
-      }
-      const supersession = defaultReviewSupersessionResponse(url);
-      if (supersession) return Promise.resolve(supersession);
-      if (url === "https://internal/sessions") {
-        return Promise.resolve(Response.json({ sessionId: "session-123", status: "created" }));
-      }
-      if (/\/sessions\/.+\/prompt$/.test(url)) {
-        return Promise.resolve(new Response("Not promptable", { status: 409 }));
-      }
-      return Promise.resolve(Response.json({ repo: "acme/widgets", metadata: null }));
-    });
-
-    await expect(
-      handlePullRequestReviewTrigger(
-        env,
-        createMockLogger(),
-        pullRequestReviewTriggerPayload,
-        "trace-prompt-deferred"
-      )
-    ).rejects.toThrow("Prompt delivery failed: 409 Not promptable");
-
-    const errorStatuses = vi
-      .mocked(postCommitStatus)
-      .mock.calls.filter(([, , , , status]) => status.state === "error");
-    expect(errorStatuses).toEqual([]);
-    expect(controlPlaneBodies(cpFetch, FINALIZE_URL)).toEqual([]);
+    expect(cpFetch).toHaveBeenCalledTimes(2);
   });
 
   it("returns early for draft PRs", async () => {
     const env = createMockEnv();
     const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      pull_request: { ...pullRequestReviewTriggerPayload.pull_request, draft: true },
+    const payload: PullRequestOpenedPayload = {
+      ...pullRequestOpenedPayload,
+      pull_request: { ...pullRequestOpenedPayload.pull_request, draft: true },
     };
 
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
+    const result = await handlePullRequestOpened(env, log, payload, "trace-0");
 
     expect(result).toEqual({ outcome: "skipped", skip_reason: "draft_pr" });
     expect(generateInstallationToken).not.toHaveBeenCalled();
@@ -1136,10 +827,10 @@ describe("handlePullRequestReviewTrigger", () => {
     });
     const env = createMockEnv();
     const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
+    const payload: PullRequestOpenedPayload = {
+      ...pullRequestOpenedPayload,
       pull_request: {
-        ...pullRequestReviewTriggerPayload.pull_request,
+        ...pullRequestOpenedPayload.pull_request,
         user: { login: "test-bot[bot]" },
       },
       sender: {
@@ -1149,7 +840,7 @@ describe("handlePullRequestReviewTrigger", () => {
       },
     };
 
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
+    const result = await handlePullRequestOpened(env, log, payload, "trace-0");
 
     expect(result).toEqual({
       outcome: "processed",
@@ -1168,10 +859,10 @@ describe("handlePullRequestReviewTrigger", () => {
     });
     const env = { ...createMockEnv(), GITHUB_REVIEWER_USERNAME: "test-reviewer[bot]" };
     const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
+    const payload: PullRequestOpenedPayload = {
+      ...pullRequestOpenedPayload,
       pull_request: {
-        ...pullRequestReviewTriggerPayload.pull_request,
+        ...pullRequestOpenedPayload.pull_request,
         user: { login: "test-bot[bot]" },
       },
       sender: {
@@ -1181,7 +872,7 @@ describe("handlePullRequestReviewTrigger", () => {
       },
     };
 
-    await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
+    await handlePullRequestOpened(env, log, payload, "trace-0");
 
     const content = promptSendBody(getControlPlaneFetch(env)).content;
     // The reviewer App is not the PR's author, so GitHub accepts an approval.
@@ -1196,10 +887,10 @@ describe("handlePullRequestReviewTrigger", () => {
     });
     const env = { ...createMockEnv(), GITHUB_REVIEWER_USERNAME: "test-reviewer[bot]" };
     const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
+    const payload: PullRequestOpenedPayload = {
+      ...pullRequestOpenedPayload,
       pull_request: {
-        ...pullRequestReviewTriggerPayload.pull_request,
+        ...pullRequestOpenedPayload.pull_request,
         user: { login: "test-reviewer[bot]" },
       },
       sender: {
@@ -1209,7 +900,7 @@ describe("handlePullRequestReviewTrigger", () => {
       },
     };
 
-    await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
+    await handlePullRequestOpened(env, log, payload, "trace-0");
 
     expect(promptSendBody(getControlPlaneFetch(env)).content).toContain('"event": "COMMENT"');
   });
@@ -1218,25 +909,22 @@ describe("handlePullRequestReviewTrigger", () => {
     const env = createMockEnv();
     const log = createMockLogger();
 
-    await handlePullRequestReviewTrigger(env, log, pullRequestReviewTriggerPayload, "trace-0");
+    await handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-0");
 
     expect(promptSendBody(getControlPlaneFetch(env)).content).not.toContain("review-token");
   });
 
-  it("reviews a bot-opened PR even when the allowlist names only humans", async () => {
-    // A PR this app opened arrives with the app itself as sender. An operator's allowlist names
-    // the people who may direct the bot, so it never names the bot — reading it as a verdict on
-    // the app's own actions is what silently dropped every self-opened PR.
+  it("rejects a bot-authored PR when the bot is not an allowed trigger user", async () => {
     vi.mocked(getGitHubConfig).mockResolvedValue({
       ...defaultConfig,
       allowedTriggerUsers: ["alice"],
     });
     const env = createMockEnv();
     const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
+    const payload: PullRequestOpenedPayload = {
+      ...pullRequestOpenedPayload,
       pull_request: {
-        ...pullRequestReviewTriggerPayload.pull_request,
+        ...pullRequestOpenedPayload.pull_request,
         user: { login: "test-bot[bot]" },
       },
       sender: {
@@ -1246,377 +934,11 @@ describe("handlePullRequestReviewTrigger", () => {
       },
     };
 
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
+    const result = await handlePullRequestOpened(env, log, payload, "trace-0");
 
-    expect(result).toEqual({
-      outcome: "processed",
-      session_id: "session-123",
-      message_id: "msg-456",
-      handler_action: "auto_review",
-    });
-  });
-
-  it("reviews a bot-opened PR without consulting the collaborator-permission API", async () => {
-    // That lookup 404s for a `[bot]` login, which the gate reads as permission_check_failed.
-    vi.mocked(checkSenderPermission).mockResolvedValue({ hasPermission: false, error: true });
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      pull_request: {
-        ...pullRequestReviewTriggerPayload.pull_request,
-        user: { login: "test-bot[bot]" },
-      },
-      sender: {
-        login: "test-bot[bot]",
-        id: 1004,
-        avatar_url: "https://avatars.githubusercontent.com/u/1004",
-      },
-    };
-
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(result).toMatchObject({ outcome: "processed", handler_action: "auto_review" });
-    expect(checkSenderPermission).not.toHaveBeenCalled();
-  });
-
-  it("skips the auto review when the PR already carries a standing approval", async () => {
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "synchronize",
-    };
-
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(result).toEqual({ outcome: "skipped", skip_reason: "pr_approved" });
-    expect(
-      getControlPlaneFetch(env).mock.calls.some(([url]) => url === "https://internal/sessions")
-    ).toBe(false);
-  });
-
-  it("fences in-flight reviews and leaves the replaced head to their close-out", async () => {
-    // Claiming supersedes every running review, so none can take the submission lease again; the
-    // sweep names the repository, so the review of the head this push replaced is closed out under
-    // the lease like any other ending. The handler itself writes nothing to the replaced head.
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "synchronize",
-      before: "oldsha1",
-    };
-
-    await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    const cpFetch = getControlPlaneFetch(env);
-    expect(findCallBody(cpFetch, /github-reviews\/claim$/)).toEqual({ repoId: 99, prNumber: 42 });
-    expect(findCallBody(cpFetch, /github-reviews\/sweep$/)).toEqual({
-      repoId: 99,
-      prNumber: 42,
-      generation: 1,
-      owner: "acme",
-      repo: "widgets",
-    });
-    const statuses = vi
-      .mocked(postCommitStatus)
-      .mock.calls.map(([, , , sha, status]) => [sha, status.state, status.description]);
-    expect(statuses).toEqual([["abc123", "success", "Skipped — PR already approved"]]);
-  });
-
-  it("writes the skip after the claim and before the sweep", async () => {
-    // After the claim no older review can start a status write; before the sweep, no close-out
-    // of a same-head review it cancels has been requested — so that close-out finds the skip
-    // already terminal and writes nothing.
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "reopened",
-    };
-
-    await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    const cpFetch = getControlPlaneFetch(env);
-    const callOrder = (url: string) =>
-      cpFetch.mock.invocationCallOrder[
-        cpFetch.mock.calls.findIndex(([calledUrl]: [string]) => calledUrl === url)
-      ];
-    const statusWrite = vi.mocked(postCommitStatus).mock.invocationCallOrder[0];
-    expect(callOrder("https://internal/internal/github-reviews/claim")).toBeLessThan(statusWrite);
-    expect(statusWrite).toBeLessThan(callOrder("https://internal/internal/github-reviews/sweep"));
-  });
-
-  it("writes the skip once while a same-head review still holds the lease", async () => {
-    // The sweep defers a review mid-submission (its lease is live) rather than cancel it. The
-    // handler cannot see that lease: it wrote the skip over a still-pending status and leaves the
-    // leaseholder's own verdict, if it lands later, to win. It never writes after the sweep.
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    const env = createMockEnv();
-    const cpFetch = getControlPlaneFetch(env);
-    const fallback = cpFetch.getMockImplementation()!;
-    cpFetch.mockImplementation((url: string, init: unknown) =>
-      url === "https://internal/internal/github-reviews/sweep"
-        ? Promise.resolve(
-            Response.json({
-              cancelledSessionIds: [],
-              deferredSessionIds: ["leaseholder"],
-              failedSessionIds: [],
-            })
-          )
-        : fallback(url, init)
-    );
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "ready_for_review",
-    };
-
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(result).toEqual({ outcome: "skipped", skip_reason: "pr_approved" });
-    expect(postCommitStatus).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(postCommitStatus).mock.invocationCallOrder[0]).toBeLessThan(
-      cpFetch.mock.invocationCallOrder[cpFetch.mock.invocationCallOrder.length - 1]
-    );
-  });
-
-  it("keeps a verdict a same-head review already published", async () => {
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    vi.mocked(getReviewStatusState).mockResolvedValue({ ok: true, state: "success" });
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "reopened",
-    };
-
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(result).toEqual({ outcome: "skipped", skip_reason: "pr_approved" });
-    expect(postCommitStatus).not.toHaveBeenCalled();
-  });
-
-  it("marks a fresh head that carries no status yet as skipped", async () => {
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    vi.mocked(getReviewStatusState).mockResolvedValue({ ok: true, state: null });
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "synchronize",
-    };
-
-    await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(
-      vi.mocked(postCommitStatus).mock.calls.map(([, , , sha, status]) => [sha, status.state])
-    ).toEqual([["abc123", "success"]]);
-  });
-
-  it("reviews as normal when the head's status cannot be read", async () => {
-    // An unreadable status is not evidence it is still pending, so no skip may be written over
-    // it — and a stand-down without its skip would leave the new head with no status at all, or
-    // a swept same-head review's close-out publishing an error. A review is the safe fallback.
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    vi.mocked(getReviewStatusState).mockResolvedValue({
-      ok: false,
-      error: "GitHub API returned 502",
-    });
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "synchronize",
-    };
-
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(result).toMatchObject({ outcome: "processed", handler_action: "auto_review" });
-    const statuses = vi
-      .mocked(postCommitStatus)
-      .mock.calls.map(([, , , sha, status]) => [sha, status.state, status.description]);
-    expect(statuses).toEqual([["abc123", "pending", "Review in progress"]]);
-    // The only sweep is the review's own, after its session exists.
-    const cpFetch = getControlPlaneFetch(env);
-    const calledUrls = cpFetch.mock.calls.map(([url]: [string]) => url);
-    const sweeps = calledUrls.filter((url: string) => /github-reviews\/sweep$/.test(url));
-    expect(sweeps).toHaveLength(1);
-    expect(calledUrls.indexOf("https://internal/sessions")).toBeLessThan(
-      calledUrls.findIndex((url: string) => /github-reviews\/sweep$/.test(url))
-    );
-  });
-
-  it("reviews as normal when the skip status cannot be written", async () => {
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    vi.mocked(postCommitStatus)
-      .mockResolvedValueOnce({ ok: false, status: 502, error: "GitHub API returned 502" })
-      .mockResolvedValue({ ok: true });
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "synchronize",
-    };
-
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(result).toMatchObject({ outcome: "processed", handler_action: "auto_review" });
-    const cpFetch = getControlPlaneFetch(env);
-    const calledUrls = cpFetch.mock.calls.map(([url]: [string]) => url);
-    expect(calledUrls.indexOf("https://internal/sessions")).toBeLessThan(
-      calledUrls.findIndex((url: string) => /github-reviews\/sweep$/.test(url))
-    );
-    expect(vi.mocked(postCommitStatus).mock.calls.at(-1)?.[4]).toMatchObject({ state: "pending" });
-  });
-
-  it("reviews as normal, writing no skip, when the stand-down's claim fails", async () => {
-    // Without the claim nothing fences an in-flight same-head review out of the lease, so an
-    // unleased skip could be overwritten by it. The normal review path claims for itself.
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    const env = createMockEnv();
-    const cpFetch = getControlPlaneFetch(env);
-    const fallback = cpFetch.getMockImplementation()!;
-    let claims = 0;
-    cpFetch.mockImplementation((url: string, init: unknown) => {
-      if (url === "https://internal/internal/github-reviews/claim" && claims++ === 0) {
-        return Promise.resolve(new Response("boom", { status: 500 }));
-      }
-      return fallback(url, init);
-    });
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "synchronize",
-    };
-
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(result).toMatchObject({ outcome: "processed", handler_action: "auto_review" });
-    expect(
-      vi.mocked(postCommitStatus).mock.calls.map(([, , , , status]) => status.description)
-    ).toEqual(["Review in progress"]);
-  });
-
-  it.each([
-    ["the head's status cannot be read", "read"],
-    ["the skip cannot be written", "write"],
-  ])("releases the stand-down's unused claim when %s", async (_name, failure) => {
-    // Its claim superseded the previous review; if the fallback review then cannot start, that
-    // review must still be able to publish.
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    if (failure === "read") {
-      vi.mocked(getReviewStatusState).mockResolvedValue({
-        ok: false,
-        error: "GitHub API returned 502",
-      });
-    } else {
-      vi.mocked(postCommitStatus)
-        .mockResolvedValueOnce({ ok: false, status: 502, error: "GitHub API returned 502" })
-        .mockResolvedValue({ ok: true });
-    }
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "synchronize",
-    };
-
-    await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    const cpFetch = getControlPlaneFetch(env);
-    const urls = cpFetch.mock.calls.map(([url]: [string]) => url);
-    const release = urls.indexOf("https://internal/internal/github-reviews/release-claim");
-    expect(release).toBeGreaterThan(-1);
-    expect(JSON.parse(cpFetch.mock.calls[release][1].body)).toEqual({
-      repoId: 99,
-      prNumber: 42,
-      generation: 1,
-    });
-    // Released before the fallback review starts.
-    expect(release).toBeLessThan(urls.indexOf("https://internal/sessions"));
-  });
-
-  it("does nothing for an approved event whose head is no longer the PR's head", async () => {
-    // A delayed `synchronize` for an old head must not claim past, sweep, or mark the review of
-    // the head the PR is at now.
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    vi.mocked(getPullRequestSnapshot).mockResolvedValue({
-      ok: true,
-      headSha: "newer456",
-      state: "open",
-      draft: false,
-    });
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "synchronize",
-    };
-
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(result).toEqual({ outcome: "skipped", skip_reason: "stale_head_sha" });
-    expect(getControlPlaneFetch(env).mock.calls.some(([url]) => /github-reviews\//.test(url))).toBe(
-      false
-    );
-    expect(postCommitStatus).not.toHaveBeenCalled();
-  });
-
-  it("does nothing for an approved event once the PR has closed", async () => {
-    vi.mocked(getPullRequestApproval).mockResolvedValue({ ok: true, approved: true });
-    vi.mocked(getPullRequestSnapshot).mockResolvedValue({
-      ok: true,
-      headSha: "abc123",
-      state: "closed",
-      draft: false,
-    });
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "reopened",
-    };
-
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(result).toEqual({ outcome: "skipped", skip_reason: "stale_head_sha" });
-    expect(getControlPlaneFetch(env).mock.calls.some(([url]) => /github-reviews\//.test(url))).toBe(
-      false
-    );
-    expect(postCommitStatus).not.toHaveBeenCalled();
-  });
-
-  it("reviews as normal when the approval lookup fails", async () => {
-    // Fail open: an unreadable approval state is not evidence of an approval.
-    vi.mocked(getPullRequestApproval).mockResolvedValue({
-      ok: false,
-      error: "GitHub API returned 502",
-    });
-    const env = createMockEnv();
-    const log = createMockLogger();
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
-      action: "synchronize",
-    };
-
-    const result = await handlePullRequestReviewTrigger(env, log, payload, "trace-0");
-
-    expect(result).toMatchObject({ outcome: "processed", handler_action: "auto_review" });
-  });
-
-  it("does not look up approvals for a PR GitHub has just opened", async () => {
-    // A brand-new PR cannot carry a review, so the call could only ever come back empty.
-    const env = createMockEnv();
-    const log = createMockLogger();
-
-    await handlePullRequestReviewTrigger(env, log, pullRequestReviewTriggerPayload, "trace-0");
-
-    expect(getPullRequestApproval).not.toHaveBeenCalled();
+    expect(result).toEqual({ outcome: "skipped", skip_reason: "sender_not_allowed" });
+    expect(generateInstallationToken).not.toHaveBeenCalled();
+    expect(getControlPlaneFetch(env)).not.toHaveBeenCalled();
   });
 
   it("returns early when autoReviewOnOpen is false", async () => {
@@ -1627,12 +949,7 @@ describe("handlePullRequestReviewTrigger", () => {
     const env = createMockEnv();
     const log = createMockLogger();
 
-    const result = await handlePullRequestReviewTrigger(
-      env,
-      log,
-      pullRequestReviewTriggerPayload,
-      "trace-0"
-    );
+    const result = await handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-0");
 
     expect(result).toEqual({ outcome: "skipped", skip_reason: "auto_review_disabled" });
     expect(generateInstallationToken).not.toHaveBeenCalled();
@@ -1648,12 +965,7 @@ describe("handlePullRequestReviewTrigger", () => {
     const env = createMockEnv();
     const log = createMockLogger();
 
-    const result = await handlePullRequestReviewTrigger(
-      env,
-      log,
-      pullRequestReviewTriggerPayload,
-      "trace-0"
-    );
+    const result = await handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-0");
 
     expect(result).toEqual({ outcome: "skipped", skip_reason: "repo_not_enabled" });
     expect(generateInstallationToken).not.toHaveBeenCalled();
@@ -1670,10 +982,10 @@ describe("handlePullRequestReviewTrigger", () => {
     const env = createMockEnv();
     const log = createMockLogger();
 
-    const result = await handlePullRequestReviewTrigger(
+    const result = await handlePullRequestOpened(
       env,
       log,
-      pullRequestReviewTriggerPayload,
+      pullRequestOpenedPayload,
       "trace-failclosed"
     );
 
@@ -1690,7 +1002,7 @@ describe("handlePullRequestReviewTrigger", () => {
     const env = createMockEnv();
     const log = createMockLogger();
 
-    await handlePullRequestReviewTrigger(env, log, pullRequestReviewTriggerPayload, "trace-0");
+    await handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-0");
 
     const cpFetch = getControlPlaneFetch(env);
     const sessionBody = sessionCreateBody(cpFetch);
@@ -1706,126 +1018,11 @@ describe("handlePullRequestReviewTrigger", () => {
     const env = createMockEnv();
     const log = createMockLogger();
 
-    await handlePullRequestReviewTrigger(env, log, pullRequestReviewTriggerPayload, "trace-0");
+    await handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-0");
 
     const cpFetch = getControlPlaneFetch(env);
     const sessionBody = sessionCreateBody(cpFetch);
     expect(sessionBody.reasoningEffort).toBe("high");
-  });
-
-  it("skips when the live PR head sha no longer matches the webhook payload", async () => {
-    vi.mocked(getPullRequestSnapshot).mockResolvedValue({
-      ok: true,
-      headSha: "def456",
-      state: "open",
-      draft: false,
-    });
-    const env = createMockEnv();
-    const log = createMockLogger();
-
-    const result = await handlePullRequestReviewTrigger(
-      env,
-      log,
-      pullRequestReviewTriggerPayload,
-      "trace-stale"
-    );
-
-    expect(result).toEqual({ outcome: "skipped", skip_reason: "stale_head_sha" });
-    // Target resolution may already have hit the control plane; the contract
-    // is that a stale snapshot never claims a generation or creates a session.
-    expect(getControlPlaneFetch(env)).not.toHaveBeenCalledWith(
-      "https://internal/internal/github-reviews/claim",
-      expect.anything()
-    );
-    expect(getControlPlaneFetch(env)).not.toHaveBeenCalledWith(
-      "https://internal/sessions",
-      expect.anything()
-    );
-    expect(log.debug).toHaveBeenCalledWith("handler.stale_head_sha", expect.anything());
-  });
-
-  it("returns skipped superseded when session creation loses the generation race (409)", async () => {
-    const env = createMockEnv();
-    const cpFetch = getControlPlaneFetch(env);
-    cpFetch.mockImplementation((url: string) => {
-      const supersession = defaultReviewSupersessionResponse(url);
-      if (supersession) return Promise.resolve(supersession);
-      if (/\/repos\/[^/]+\/[^/]+\/metadata$/.test(url)) {
-        return Promise.resolve(
-          new Response(JSON.stringify({ repo: "acme/widgets", metadata: null }), { status: 200 })
-        );
-      }
-      if (url === "https://internal/sessions") {
-        return Promise.resolve(
-          new Response(
-            JSON.stringify({ error: "review generation superseded", code: "review_superseded" }),
-            { status: 409 }
-          )
-        );
-      }
-      return Promise.resolve(new Response("Not found", { status: 404 }));
-    });
-    const log = createMockLogger();
-
-    const result = await handlePullRequestReviewTrigger(
-      env,
-      log,
-      pullRequestReviewTriggerPayload,
-      "trace-superseded"
-    );
-
-    expect(result).toEqual({ outcome: "skipped", skip_reason: "superseded" });
-    expect(postCommitStatus).not.toHaveBeenCalled();
-  });
-
-  it("still returns processed when the stale-review sweep fails", async () => {
-    const env = createMockEnv();
-    const cpFetch = getControlPlaneFetch(env);
-    cpFetch.mockImplementation((url: string) => {
-      if (url === "https://internal/internal/github-reviews/claim") {
-        return Promise.resolve(new Response(JSON.stringify({ generation: 2 }), { status: 200 }));
-      }
-      if (url === "https://internal/internal/github-reviews/sweep") {
-        return Promise.resolve(new Response("Internal Server Error", { status: 500 }));
-      }
-      if (/\/repos\/[^/]+\/[^/]+\/metadata$/.test(url)) {
-        return Promise.resolve(
-          new Response(JSON.stringify({ repo: "acme/widgets", metadata: null }), { status: 200 })
-        );
-      }
-      if (url === "https://internal/sessions") {
-        return Promise.resolve(
-          new Response(JSON.stringify({ sessionId: "session-123", status: "created" }), {
-            status: 200,
-          })
-        );
-      }
-      if (/\/sessions\/.+\/prompt$/.test(url)) {
-        return Promise.resolve(
-          new Response(JSON.stringify({ messageId: "msg-456" }), { status: 200 })
-        );
-      }
-      return Promise.resolve(new Response("Not found", { status: 404 }));
-    });
-    const log = createMockLogger();
-
-    const result = await handlePullRequestReviewTrigger(
-      env,
-      log,
-      pullRequestReviewTriggerPayload,
-      "trace-sweep-fail"
-    );
-
-    expect(result).toEqual({
-      outcome: "processed",
-      session_id: "session-123",
-      message_id: "msg-456",
-      handler_action: "auto_review",
-    });
-    expect(log.warn).toHaveBeenCalledWith(
-      "review_sweep.request_failed",
-      expect.objectContaining({ status: 500 })
-    );
   });
 });
 
@@ -1881,6 +1078,7 @@ describe("handleReviewRequested", () => {
     );
 
     const cpFetch = getControlPlaneFetch(env);
+    expect(cpFetch).toHaveBeenCalledTimes(5);
 
     // Verify session creation
     const sessionBody = sessionCreateBody(cpFetch);
@@ -1900,13 +1098,6 @@ describe("handleReviewRequested", () => {
     expect(promptBody.content).toContain("Pull Request #42");
     expect(promptBody.content).toContain("acme/widgets");
     expect(promptBody.content).toContain("gh pr diff 42");
-    expect(promptBody.callbackContext).toEqual({
-      source: "github",
-      owner: "acme",
-      repo: "widgets",
-      prNumber: 42,
-      headSha: "abc123",
-    });
 
     // Verify logging
     expect(log.info).toHaveBeenCalledWith(
@@ -1923,6 +1114,70 @@ describe("handleReviewRequested", () => {
         message_id: "msg-456",
       })
     );
+
+    // The new review claims its PR, actorless, after the session exists and before its prompt.
+    const urls = cpFetch.mock.calls.map(([url]) => String(url));
+    const supersedeAt = urls.indexOf(SUPERSEDE_URL);
+    expect(supersedeAt).toBeGreaterThan(urls.indexOf("https://internal/sessions"));
+    expect(urls.findIndex((url) => url.endsWith("/prompt"))).toBeGreaterThan(supersedeAt);
+    const supersede = cpFetch.mock.calls[supersedeAt][1] as RequestInit;
+    expect(new Headers(supersede.headers).has("X-OpenInspect-Actor")).toBe(false);
+    expect(JSON.parse(String(supersede.body))).toEqual({
+      sessionId: "session-123",
+      repositoryId: 99,
+      pullNumber: 42,
+    });
+  });
+
+  it.each(["review_superseded", "SESSION_NOT_PROMPTABLE"])(
+    "skips when a newer review displaced this one before its prompt (%s)",
+    async (code) => {
+      const env = createMockEnv();
+      mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+        Response.json({ error: "replaced", code }, { status: 409 })
+      );
+
+      await expect(
+        handleReviewRequested(env, createMockLogger(), reviewRequestedPayload, "trace-replaced")
+      ).resolves.toEqual({ outcome: "skipped", skip_reason: "review_superseded" });
+    }
+  );
+
+  it("still fails on any other prompt refusal", async () => {
+    const env = createMockEnv();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+      Response.json({ error: "sandbox", code: "SANDBOX_RECOVERY_REQUIRED" }, { status: 409 })
+    );
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewRequestedPayload, "trace-other")
+    ).rejects.toThrow("Prompt delivery failed: 409");
+  });
+
+  it("still prompts when supersession is unavailable", async () => {
+    const env = createMockEnv();
+    const log = createMockLogger();
+    mockControlPlaneResponse(
+      env,
+      /^https:\/\/internal\/github\/reviews\/supersede$/,
+      () => new Response("unavailable", { status: 503 })
+    );
+
+    await expect(
+      handleReviewRequested(env, log, reviewRequestedPayload, "trace-unavailable")
+    ).resolves.toMatchObject({ outcome: "processed", session_id: "session-123" });
+    expect(log.warn).toHaveBeenCalledWith(
+      "review.supersession_failed",
+      expect.objectContaining({ session_id: "session-123" })
+    );
+  });
+
+  it("does not supersede for a mention session", async () => {
+    const env = createMockEnv();
+    await handleIssueComment(env, createMockLogger(), issueCommentPayload, "trace-mention");
+    expect(
+      getControlPlaneFetch(env).mock.calls.some(([url]) => String(url) === SUPERSEDE_URL)
+    ).toBe(false);
   });
 
   it("encodes nested repository owners in the reaction URL", async () => {
@@ -1944,96 +1199,6 @@ describe("handleReviewRequested", () => {
       "eyes",
       "Open-Inspect"
     );
-  });
-
-  it("posts pending, then closes out through the lease, when the prompt is rejected", async () => {
-    const env = createMockEnv();
-    const cpFetch = getControlPlaneFetch(env);
-    mockControlPlaneResponse(
-      env,
-      /\/sessions\/.+\/prompt$/,
-      () => new Response("Bad request", { status: 400 })
-    );
-
-    await expect(
-      handleReviewRequested(env, createMockLogger(), reviewRequestedPayload, "trace-review-failed")
-    ).rejects.toThrow("Prompt delivery failed: 400 Bad request");
-
-    expect(postCommitStatus).toHaveBeenNthCalledWith(
-      1,
-      "test-installation-token",
-      "acme",
-      "widgets",
-      "abc123",
-      {
-        state: "pending",
-        context: "open-inspect",
-        description: "Review in progress",
-      },
-      "Open-Inspect"
-    );
-    expect(postCommitStatus).toHaveBeenLastCalledWith(
-      "test-installation-token",
-      "acme",
-      "widgets",
-      "abc123",
-      {
-        state: "error",
-        context: "open-inspect",
-        description: "Review failed to start",
-      },
-      "Open-Inspect"
-    );
-    expect(controlPlaneBodies(cpFetch, CLOSE_OUT_URL)).toEqual([
-      {
-        sessionId: "session-123",
-        request: { owner: "acme", repo: "widgets", description: "Review failed to start" },
-      },
-    ]);
-  });
-
-  it("rolls back its claim when the control plane refuses the session", async () => {
-    // A coded 409 is a refusal, not a newer review's claim: no session carries this generation.
-    const env = createMockEnv();
-    mockControlPlaneResponse(env, /^https:\/\/internal\/sessions$/, () =>
-      Response.json({ code: "team_archived" }, { status: 409 })
-    );
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("", { status: 201 })));
-
-    expect(
-      await handleReviewRequested(env, createMockLogger(), reviewRequestedPayload, "trace-refused")
-    ).toEqual({ outcome: "skipped", skip_reason: "team_archived" });
-    expect(
-      controlPlaneBodies(
-        getControlPlaneFetch(env),
-        "https://internal/internal/github-reviews/release-claim"
-      )
-    ).toEqual([{ repoId: 99, prNumber: 42, generation: 1 }]);
-  });
-
-  it("rolls back its claim when session create returns a 409 without the superseded code", async () => {
-    // A harness refusal is a code-less 409. Reading it as superseded would keep the claim and
-    // fence out the review still running on the previous generation.
-    const env = createMockEnv();
-    mockControlPlaneResponse(env, /^https:\/\/internal\/sessions$/, () =>
-      Response.json({ error: "No qualified model is enabled" }, { status: 409 })
-    );
-    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("", { status: 201 })));
-
-    const result = await handleReviewRequested(
-      env,
-      createMockLogger(),
-      reviewRequestedPayload,
-      "trace-harness-refused"
-    ).catch((err: unknown) => err);
-
-    expect(result).not.toEqual({ outcome: "skipped", skip_reason: "superseded" });
-    expect(
-      controlPlaneBodies(
-        getControlPlaneFetch(env),
-        "https://internal/internal/github-reviews/release-claim"
-      )
-    ).toEqual([{ repoId: 99, prNumber: 42, generation: 1 }]);
   });
 
   it("returns early if reviewer is not the bot", async () => {
@@ -2124,123 +1289,42 @@ describe("handleReviewRequested", () => {
     expect(getControlPlaneFetch(env)).not.toHaveBeenCalled();
     expect(log.debug).toHaveBeenCalledWith("handler.repo_not_enabled", expect.anything());
   });
-
-  it("skips when the live PR head sha no longer matches the webhook payload", async () => {
-    vi.mocked(getPullRequestSnapshot).mockResolvedValue({
-      ok: true,
-      headSha: "def456",
-      state: "open",
-      draft: false,
-    });
-    const env = createMockEnv();
-    const log = createMockLogger();
-
-    const result = await handleReviewRequested(env, log, reviewRequestedPayload, "trace-stale");
-
-    expect(result).toEqual({ outcome: "skipped", skip_reason: "stale_head_sha" });
-    expect(getControlPlaneFetch(env)).not.toHaveBeenCalledWith(
-      "https://internal/internal/github-reviews/claim",
-      expect.anything()
-    );
-    expect(getControlPlaneFetch(env)).not.toHaveBeenCalledWith(
-      "https://internal/sessions",
-      expect.anything()
-    );
-    expect(log.debug).toHaveBeenCalledWith("handler.stale_head_sha", expect.anything());
-  });
-
-  it("honors an explicit review request while the PR is still a draft", async () => {
-    vi.mocked(getPullRequestSnapshot).mockResolvedValue({
-      ok: true,
-      headSha: "abc123",
-      state: "open",
-      draft: true,
-    });
-    const env = createMockEnv();
-    const log = createMockLogger();
-
-    const result = await handleReviewRequested(env, log, reviewRequestedPayload, "trace-draft");
-
-    expect(result).toEqual({
-      outcome: "processed",
-      session_id: "session-123",
-      message_id: "msg-456",
-      handler_action: "review",
-    });
-    expect(getControlPlaneFetch(env)).toHaveBeenCalledWith(
-      "https://internal/internal/github-reviews/claim",
-      expect.anything()
-    );
-  });
-
-  it("skips when the PR has already closed by the time of the freshness check", async () => {
-    vi.mocked(getPullRequestSnapshot).mockResolvedValue({
-      ok: true,
-      headSha: "abc123",
-      state: "closed",
-      draft: false,
-    });
-    const env = createMockEnv();
-    const log = createMockLogger();
-
-    const result = await handleReviewRequested(env, log, reviewRequestedPayload, "trace-closed");
-
-    expect(result).toEqual({ outcome: "skipped", skip_reason: "stale_head_sha" });
-    expect(getControlPlaneFetch(env)).not.toHaveBeenCalledWith(
-      "https://internal/internal/github-reviews/claim",
-      expect.anything()
-    );
-    expect(getControlPlaneFetch(env)).not.toHaveBeenCalledWith(
-      "https://internal/sessions",
-      expect.anything()
-    );
-  });
 });
 
 describe("review session marking", () => {
-  // Only a fenced review session may mint the reviewer App's token, so a mention answered on
-  // the PR or in a review thread can never approve under that App.
+  // Only a session marked as a review may mint the reviewer App's token, so a mention
+  // answered on the PR or in a review thread can never approve under that App.
   it.each([
     {
       action: "review",
-      fenced: true,
+      githubReview: true,
       run: (env: Env) =>
         handleReviewRequested(env, createMockLogger(), reviewRequestedPayload, "trace-mark"),
     },
     {
       action: "auto_review",
-      fenced: true,
+      githubReview: true,
       run: (env: Env) =>
-        handlePullRequestReviewTrigger(
-          env,
-          createMockLogger(),
-          pullRequestReviewTriggerPayload,
-          "trace-mark"
-        ),
+        handlePullRequestOpened(env, createMockLogger(), pullRequestOpenedPayload, "trace-mark"),
     },
     {
       action: "comment",
-      fenced: false,
+      githubReview: false,
       run: (env: Env) =>
         handleIssueComment(env, createMockLogger(), issueCommentPayload, "trace-mark"),
     },
     {
       action: "review_comment",
-      fenced: false,
+      githubReview: false,
       run: (env: Env) =>
         handleReviewComment(env, createMockLogger(), reviewCommentPayload, "trace-mark"),
     },
-  ])("fences a $action session only when it is a review: $fenced", async ({ fenced, run }) => {
+  ])("marks a $action session githubReview=$githubReview", async ({ githubReview, run }) => {
     const env = createMockEnv();
 
     await run(env);
 
-    const { githubReview } = sessionCreateBody(getControlPlaneFetch(env));
-    if (fenced) {
-      expect(githubReview).toMatchObject({ prNumber: 42, headSha: expect.any(String) });
-    } else {
-      expect(githubReview).toBeUndefined();
-    }
+    expect(sessionCreateBody(getControlPlaneFetch(env)).githubReview).toBe(githubReview);
   });
 });
 
@@ -2282,10 +1366,10 @@ describe("bot login matching", () => {
       allowedTriggerUsers: ["test-reviewer[bot]"],
     });
     const env = { ...createMockEnv(), GITHUB_REVIEWER_USERNAME: "Test-Reviewer[bot]" } as Env;
-    const payload: PullRequestReviewTriggerPayload = {
-      ...pullRequestReviewTriggerPayload,
+    const payload: PullRequestOpenedPayload = {
+      ...pullRequestOpenedPayload,
       pull_request: {
-        ...pullRequestReviewTriggerPayload.pull_request,
+        ...pullRequestOpenedPayload.pull_request,
         user: { login: "test-reviewer[bot]" },
       },
       sender: {
@@ -2295,7 +1379,7 @@ describe("bot login matching", () => {
       },
     };
 
-    await handlePullRequestReviewTrigger(env, createMockLogger(), payload, "trace-case");
+    await handlePullRequestOpened(env, createMockLogger(), payload, "trace-case");
 
     expect(promptSendBody(getControlPlaneFetch(env)).content).toContain('"event": "COMMENT"');
   });
@@ -2590,31 +1674,15 @@ describe("error handling", () => {
     await expect(handlerPromise).rejects.toThrow("Session creation failed: 500");
   });
 
-  it("throws without creating a session when the review generation claim fails", async () => {
-    const env = createMockEnv();
-    mockControlPlaneResponse(
-      env,
-      /github-reviews\/claim$/,
-      () => new Response("Internal Server Error", { status: 500 })
-    );
-
-    await expect(
-      handleReviewRequested(env, createMockLogger(), reviewRequestedPayload, "trace-claim")
-    ).rejects.toThrow("Review generation claim failed: 500");
-    expect(
-      getControlPlaneFetch(env).mock.calls.some(([url]) => url === "https://internal/sessions")
-    ).toBe(false);
-  });
-
   it("proceeds with session even if reaction fails", async () => {
     const env = createMockEnv();
     const log = createMockLogger();
     vi.mocked(postReaction).mockResolvedValue(false);
 
-    const result = await handleReviewRequested(env, log, reviewRequestedPayload, "trace-reaction");
+    await handleReviewRequested(env, log, reviewRequestedPayload, "trace-reaction");
 
     // Session should still be created despite reaction failure
-    expect(result).toMatchObject({ outcome: "processed", session_id: "session-123" });
+    expect(getControlPlaneFetch(env)).toHaveBeenCalledTimes(5);
     expect(log.warn).toHaveBeenCalledWith("acknowledgment.failed", expect.any(Object));
   });
 });
@@ -2669,10 +1737,10 @@ describe("integration config", () => {
     expect(sessionCreateBody(getControlPlaneFetch(env)).harness).toBe("claude");
 
     const env2 = createMockEnv();
-    await handlePullRequestReviewTrigger(
+    await handlePullRequestOpened(
       env2,
       createMockLogger(),
-      pullRequestReviewTriggerPayload,
+      pullRequestOpenedPayload,
       "trace-harness-2"
     );
     expect(sessionCreateBody(getControlPlaneFetch(env2)).harness).toBe("claude");
@@ -2757,7 +1825,7 @@ describe("integration config", () => {
     {
       name: "pull request opened",
       run: (env: Env, log: Logger) =>
-        handlePullRequestReviewTrigger(env, log, pullRequestReviewTriggerPayload, "trace-mismatch"),
+        handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-mismatch"),
     },
   ])("refuses a harness/model mismatch for $name", async ({ run }) => {
     vi.mocked(getGitHubConfig).mockResolvedValue({
@@ -2828,10 +1896,11 @@ describe("integration config", () => {
     const env = createMockEnv();
     const log = createMockLogger();
 
-    const result = await handleReviewRequested(env, log, reviewRequestedPayload, "trace-null");
+    await handleReviewRequested(env, log, reviewRequestedPayload, "trace-null");
 
     // Should proceed normally — null means all repos allowed
-    expect(result).toMatchObject({ outcome: "processed", session_id: "session-123" });
+    const cpFetch = getControlPlaneFetch(env);
+    expect(cpFetch).toHaveBeenCalledTimes(5);
   });
 
   it("rejects sender not in allowedTriggerUsers (handleIssueComment)", async () => {
@@ -2927,7 +1996,7 @@ describe("integration config", () => {
     );
   });
 
-  it("handlePullRequestReviewTrigger rejects sender not in allowedTriggerUsers", async () => {
+  it("handlePullRequestOpened rejects sender not in allowedTriggerUsers", async () => {
     vi.mocked(getGitHubConfig).mockResolvedValue({
       ...defaultConfig,
       allowedTriggerUsers: ["someone-else"],
@@ -2935,10 +2004,10 @@ describe("integration config", () => {
     const env = createMockEnv();
     const log = createMockLogger();
 
-    const result = await handlePullRequestReviewTrigger(
+    const result = await handlePullRequestOpened(
       env,
       log,
-      pullRequestReviewTriggerPayload,
+      pullRequestOpenedPayload,
       "trace-pr-gating"
     );
 
@@ -2995,7 +2064,7 @@ describe("integration config", () => {
     expect(promptBody.content).toContain("Run tests first.");
   });
 
-  it("codeReviewInstructions flows into review prompt (handlePullRequestReviewTrigger)", async () => {
+  it("codeReviewInstructions flows into review prompt (handlePullRequestOpened)", async () => {
     vi.mocked(getGitHubConfig).mockResolvedValue({
       ...defaultConfig,
       codeReviewInstructions: "Check for SQL injection.",
@@ -3003,12 +2072,7 @@ describe("integration config", () => {
     const env = createMockEnv();
     const log = createMockLogger();
 
-    await handlePullRequestReviewTrigger(
-      env,
-      log,
-      pullRequestReviewTriggerPayload,
-      "trace-pr-instr"
-    );
+    await handlePullRequestOpened(env, log, pullRequestOpenedPayload, "trace-pr-instr");
 
     const cpFetch = getControlPlaneFetch(env);
     const promptBody = promptSendBody(cpFetch);
@@ -3079,8 +2143,6 @@ describe("default environment targets", () => {
           })
         );
       }
-      const supersession = defaultReviewSupersessionResponse(url);
-      if (supersession) return Promise.resolve(supersession);
       if (/\/repos\/[^/]+\/[^/]+\/metadata$/.test(url)) {
         if (opts.metadataStatus) {
           return Promise.resolve(new Response("Error", { status: opts.metadataStatus }));
@@ -3398,10 +2460,10 @@ describe("default environment targets", () => {
       },
     });
 
-    const result = await handlePullRequestReviewTrigger(
+    const result = await handlePullRequestOpened(
       env,
       log,
-      pullRequestReviewTriggerPayload,
+      pullRequestOpenedPayload,
       "trace-env-nm"
     );
 
@@ -3447,5 +2509,212 @@ describe("default environment targets", () => {
 
     const sessionBody = sessionCreateBody(getControlPlaneFetch(env));
     expect(sessionBody.environmentId).toBe("env_abc");
+  });
+});
+
+describe("review commit status", () => {
+  const HEAD_SHA = "0123456789abcdef0123456789abcdef01234567";
+  const SESSION_URL = "https://app.example.com/session/session-123";
+  const reviewPayload: ReviewRequestedPayload = {
+    ...reviewRequestedPayload,
+    pull_request: {
+      ...reviewRequestedPayload.pull_request,
+      head: { ...reviewRequestedPayload.pull_request.head, sha: HEAD_SHA },
+    },
+  };
+
+  function envWithWebApp(): Env {
+    return { ...createMockEnv(), WEB_APP_URL: "https://app.example.com/" };
+  }
+
+  it("writes pending before superseding and hands its commit to the prompt", async () => {
+    const env = envWithWebApp();
+    const cpFetch = getControlPlaneFetch(env);
+    let supersededBeforePending: boolean | undefined;
+    vi.mocked(postCommitStatus).mockImplementation(async () => {
+      supersededBeforePending = cpFetch.mock.calls.some(([url]) => url === SUPERSEDE_URL);
+      return 201;
+    });
+
+    await handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-status");
+
+    expect(postCommitStatus).toHaveBeenCalledWith(
+      "test-installation-token",
+      {
+        repositoryPath: "acme/widgets",
+        sha: HEAD_SHA,
+        state: "pending",
+        context: "open-inspect/review",
+        description: "Review in progress",
+        targetUrl: SESSION_URL,
+      },
+      "Open-Inspect"
+    );
+    expect(supersededBeforePending).toBe(false);
+    const promptBody = findCallBody(cpFetch, /\/sessions\/session-123\/prompt$/);
+    expect(promptBody.callbackContext).toEqual({
+      source: "github_review",
+      repositoryId: 99,
+      repoOwner: "acme",
+      repoName: "widgets",
+      headSha: HEAD_SHA,
+    });
+  });
+
+  it("writes the status for an auto-review too", async () => {
+    const env = envWithWebApp();
+    const payload: PullRequestOpenedPayload = {
+      ...pullRequestOpenedPayload,
+      pull_request: {
+        ...pullRequestOpenedPayload.pull_request,
+        head: { ...pullRequestOpenedPayload.pull_request.head, sha: HEAD_SHA },
+      },
+    };
+
+    await handlePullRequestOpened(env, createMockLogger(), payload, "trace-auto");
+
+    expect(postCommitStatus).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ state: "pending", sha: HEAD_SHA }),
+      expect.any(String)
+    );
+  });
+
+  it("prompts without a callback when the pending write is refused", async () => {
+    const env = envWithWebApp();
+    vi.mocked(postCommitStatus).mockResolvedValue(403);
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-no-permission")
+    ).resolves.toMatchObject({ outcome: "processed" });
+
+    const promptBody = findCallBody(getControlPlaneFetch(env), /\/sessions\/session-123\/prompt$/);
+    expect(promptBody).not.toHaveProperty("callbackContext");
+  });
+
+  it("writes no status without a web app URL", async () => {
+    await handleReviewRequested(createMockEnv(), createMockLogger(), reviewPayload, "trace-off");
+
+    expect(postCommitStatus).not.toHaveBeenCalled();
+  });
+
+  it("writes no status for a mention", async () => {
+    await handleIssueComment(envWithWebApp(), createMockLogger(), issueCommentPayload, "trace-m");
+
+    expect(postCommitStatus).not.toHaveBeenCalled();
+  });
+
+  it("fails its own status when the prompt is refused", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+      Response.json({ error: "sandbox", code: "SANDBOX_RECOVERY_REQUIRED" }, { status: 409 })
+    );
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "pending",
+      targetUrl: SESSION_URL,
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-refused")
+    ).rejects.toThrow("Prompt delivery failed: 409");
+
+    expect(postCommitStatus).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({ state: "failure", description: "Review did not start" }),
+      expect.any(String)
+    );
+  });
+
+  it("leaves a newer review's status alone when the prompt is refused", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+      Response.json({ error: "sandbox", code: "SANDBOX_RECOVERY_REQUIRED" }, { status: 409 })
+    );
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "pending",
+      targetUrl: "https://app.example.com/session/session-newer",
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-newer")
+    ).rejects.toThrow();
+
+    expect(postCommitStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves a newer review's status on the same head when displaced", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+      Response.json({ error: "replaced", code: "review_superseded" }, { status: 409 })
+    );
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "pending",
+      targetUrl: "https://app.example.com/session/session-newer",
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-displaced")
+    ).resolves.toEqual({ outcome: "skipped", skip_reason: "review_superseded" });
+
+    expect(postCommitStatus).toHaveBeenCalledTimes(1);
+  });
+
+  it("fails its own status when displaced by a review of another head", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () =>
+      Response.json({ error: "replaced", code: "review_superseded" }, { status: 409 })
+    );
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "pending",
+      targetUrl: SESSION_URL,
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-other-head")
+    ).resolves.toEqual({ outcome: "skipped", skip_reason: "review_superseded" });
+
+    expect(postCommitStatus).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({ state: "failure", description: "Review did not start" }),
+      expect.any(String)
+    );
+  });
+
+  it("fails its own status when the prompt request errors before an answer", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () => {
+      throw new Error("network down");
+    });
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "pending",
+      targetUrl: SESSION_URL,
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-network")
+    ).rejects.toThrow("network down");
+
+    expect(postCommitStatus).toHaveBeenLastCalledWith(
+      expect.any(String),
+      expect.objectContaining({ state: "failure" }),
+      expect.any(String)
+    );
+  });
+
+  it("keeps a status the prompt's own completion already replaced", async () => {
+    const env = envWithWebApp();
+    mockControlPlaneResponse(env, /\/sessions\/.+\/prompt$/, () => {
+      throw new Error("response lost");
+    });
+    vi.mocked(readLatestCommitStatus).mockResolvedValue({
+      state: "success",
+      targetUrl: SESSION_URL,
+    });
+
+    await expect(
+      handleReviewRequested(env, createMockLogger(), reviewPayload, "trace-late")
+    ).rejects.toThrow("response lost");
+
+    expect(postCommitStatus).toHaveBeenCalledTimes(1);
   });
 });

@@ -331,8 +331,11 @@ GitHub OAuth sign-in, but its client pair is optional when Google is the only si
      session-created pull requests)_
    - Metadata: **Read-only**
    - If enabling the GitHub bot, also grant Actions: **Read-only** _(workflow-run automations)_,
-     Checks: **Read-only** _(check-suite automations)_, Commit statuses: **Read & Write**, and
-     Issues: **Read & Write**.
+     Checks: **Read-only** _(check-suite automations)_, Issues: **Read & Write**, and Commit
+     statuses: **Read & Write** _(review status on reviewed PRs)_.
+   - If PR-event automations will post a commit status, also grant Commit statuses: **Read &
+     Write**. Adding it to an existing App takes effect only after each installation's owner
+     approves the permission request.
 6. If using `ALLOWED_GITHUB_ORGS`, set **Organization permissions**:
    - Members: **Read-only**
    - For existing GitHub Apps, republish the permission change and request/approve installation
@@ -340,9 +343,8 @@ GitHub OAuth sign-in, but its client pair is optional when Google is the only si
 7. If enabling GitHub sign-in, set **Account permissions**:
    - Email addresses: **Read-only** _(every GitHub sign-in requires a verified email, including
      username-only, org-only, and intentionally open deployments)_
-   - For existing GitHub Apps, republish each permission change. **Account permissions** are
-     user-scoped: each signing-in user must reauthorize the app before the new permission applies —
-     an installation approval does not grant it.
+   - For existing GitHub Apps, republish the permission change and request/approve installation
+     updates, otherwise the added permission does not apply to current installs.
 8. Click **"Create GitHub App"**
 9. Note the **App ID** (top of page). If enabling GitHub sign-in, also note the **Client ID**.
 10. If enabling GitHub sign-in, under **"Client secrets"**, click **"Generate a new client secret"**
@@ -1233,9 +1235,9 @@ For configuration and troubleshooting, see [Linear Integration](./integrations/L
 
 The GitHub bot handles PR review assignments and @mention commands. To deploy it, set
 `enable_github_bot = true` in `terraform.tfvars` and run `terraform apply`, then set these in
-`deploy.env` and run the Cloudflare deploy. As with Slack and Linear, the control plane binds the
-bot back (`GITHUB_BOT`, for review completion callbacks), so the first deploy sets
-`ENABLE_SERVICE_BINDINGS=false`; then set it to `true` and deploy again.
+`deploy.env` and run the Cloudflare deploy. Unlike Slack and Linear, this needs no
+`ENABLE_SERVICE_BINDINGS` step: only the GitHub bot binds the control plane, which is already
+deployed.
 
 ```bash
 ENABLE_GITHUB_BOT=true
@@ -1269,11 +1271,6 @@ After the GitHub bot worker is deployed, configure the GitHub App for webhook de
    - **Check suites**
    - **Workflow runs** _(required for GitHub workflow-run automations)_
 5. Click **Save changes**
-
-**Commit statuses** is a repository permission, so changing it on an existing app creates an
-installation permission-review request. The owner of the account the app is installed on — an
-organization owner, or the user for a personal-account installation — must accept it before the bot
-can post commit statuses. Until then the installation keeps its previous, narrower permissions.
 
 ### Find Your Bot Username
 
@@ -1363,9 +1360,6 @@ GH_OAUTH_CLIENT_ID
 GOOGLE_CLIENT_ID
 GH_APP_ID
 GH_APP_INSTALLATION_ID
-GH_REVIEWER_APP_ID
-GH_REVIEWER_APP_INSTALLATION_ID
-GH_REVIEWER_USERNAME
 ENABLE_SLACK_BOT
 ENABLE_GITHUB_BOT
 GH_BOT_USERNAME
@@ -1478,9 +1472,6 @@ Secrets for credentials:
 | `GH_APP_ID`                                | Required GitHub App repository-access ID                                                                                          |
 | `GH_APP_PRIVATE_KEY`                       | Required GitHub App repository-access private key (PKCS#8 format)                                                                 |
 | `GH_APP_INSTALLATION_ID`                   | Required GitHub App repository-access installation ID                                                                             |
-| `GH_REVIEWER_APP_ID`                       | Optional reviewer App ID; set with the three values below                                                                         |
-| `GH_REVIEWER_APP_PRIVATE_KEY`              | Optional reviewer App private key (PKCS#8 format)                                                                                 |
-| `GH_REVIEWER_APP_INSTALLATION_ID`          | Optional reviewer App installation ID                                                                                             |
 | `ENABLE_SLACK_BOT`                         | `true` to deploy Slack bot, `false` to skip (default: `true`)                                                                     |
 | `SLACK_BOT_TOKEN`                          | Slack bot token (required if enabled)                                                                                             |
 | `SLACK_SIGNING_SECRET`                     | Slack signing secret (required if enabled)                                                                                        |
@@ -1511,7 +1502,6 @@ Secrets for credentials:
 | `ENABLE_GITHUB_BOT`                        | `true` to deploy GitHub bot worker (or empty to skip)                                                                             |
 | `GH_WEBHOOK_SECRET`                        | GitHub webhook secret (required if GitHub bot enabled)                                                                            |
 | `GH_BOT_USERNAME`                          | GitHub App bot username, e.g., `my-app[bot]` (required if GitHub bot enabled)                                                     |
-| `GH_REVIEWER_USERNAME`                     | Reviewer App login, e.g., `my-reviewer[bot]`; set with the three `GH_REVIEWER_APP_*` values                                       |
 | `APP_NAME`                                 | Optional display name for whitelabeling (default: `Open-Inspect`)                                                                 |
 | `APP_ICON_URL`                             | Optional URL to a custom logo/favicon (default: built-in icon)                                                                    |
 

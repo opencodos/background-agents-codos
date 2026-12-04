@@ -78,7 +78,7 @@ function failureHarness(overrides: Partial<InvocationRunAggregate> = {}) {
       ...overrides,
     }),
     tryMarkInvocationFailureCounted: vi.fn().mockResolvedValue(true),
-    incrementConsecutiveFailures: vi.fn().mockResolvedValue(5),
+    incrementConsecutiveFailures: vi.fn().mockResolvedValue(3),
     autoPause: vi.fn().mockResolvedValue(undefined),
     disableSettledOneShots: vi.fn().mockResolvedValue(undefined),
     resetConsecutiveFailures: vi.fn().mockResolvedValue(undefined),

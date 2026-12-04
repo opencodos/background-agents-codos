@@ -36,7 +36,6 @@ import {
   serviceRequestHeaders,
   waitForSandboxStatus,
 } from "./helpers";
-import { DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS } from "@open-inspect/shared/types/automations";
 
 const BASE = "https://test.local";
 const BROWSER_USER_ID = "11111111111111111111111111111111";
@@ -78,7 +77,6 @@ function automation(id: string, userId: string): AutomationRow {
     model: TEST_MODELS.default,
     reasoning_effort: null,
     enabled: 1,
-    max_concurrent_runs: DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS,
     next_run_at: null,
     consecutive_failures: 0,
     created_by: userId,

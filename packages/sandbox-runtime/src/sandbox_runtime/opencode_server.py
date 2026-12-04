@@ -48,8 +48,6 @@ NOOP_API_KEY_PLACEHOLDER: Final = "noop"
 NOOP_LLM_START_TIMEOUT_SECONDS: Final = 10.0
 # Must match the efforts of ``noop/reasoning`` in the shared model catalog.
 NOOP_REASONING_EFFORTS: Final = ("low", "high")
-# Model behind the `mid` subagent, by provider; a provider with no entry runs it on the session model.
-MID_TIER_MODELS: Final = {"anthropic": "claude-sonnet-5-5", "openai": "gpt-5.6-terra"}
 
 # Ordered, last match wins. Everything is allowed: the sandbox is the boundary
 # and no one is there to answer a permission prompt. Then:
@@ -361,13 +359,6 @@ class OpenCodeServer:
     def build_config(self, mcp_config: Mapping[str, Any]) -> dict[str, Any]:
         config: dict[str, Any] = {
             "model": f"{self.provider}/{self.model}",
-            "agents": {
-                "mid": {
-                    "mode": "subagent",
-                    "model": f"{self.provider}/{MID_TIER_MODELS.get(self.provider, self.model)}",
-                    "description": "Mid-tier model for subagents that check work against stated rules",
-                }
-            },
             "permissions": [dict(rule) for rule in PERMISSIONS],
             "mcp": {**mcp_config, OI_MCP_SERVER_NAME: self._oi_mcp_server()},
             # The catalog gives these models no reasoning variants; the

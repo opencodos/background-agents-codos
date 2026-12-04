@@ -22,7 +22,6 @@ import { commitSigningRoutes } from "./commit-signing";
 import { environmentSecretsRoutes } from "./environment-secrets";
 import { environmentRoutes } from "./environments";
 import { githubReviewerTokenRoutes } from "./github-reviewer-token";
-import { githubReviewRoutes } from "./github-reviews";
 import { githubReviewSupersessionRoutes } from "./github-review-supersession";
 import { githubRoutingRoutes } from "./github-route";
 import { healthRoutes } from "./health";
@@ -141,9 +140,7 @@ export const catalog: readonly RouteModule[] = [
   // Webhooks (public routes — auth handled per-route)
   webhookRoutes,
 
-  // GitHub review-generation supersession (github-bot service auth, fork-only)
-  githubReviewRoutes,
-  // Read-only GitHub bot routing hints, then upstream's best-effort review supersession
+  // Read-only GitHub bot routing hints, then review supersession
   githubRoutingRoutes,
   githubReviewSupersessionRoutes,
 

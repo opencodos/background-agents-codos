@@ -10,10 +10,29 @@ import {
   type AnalyticsPullRequestFunnel,
   type AnalyticsScope,
   type AnalyticsSessionOriginEntry,
+  type AnalyticsReliabilitySourceEntry,
+  type AnalyticsSourceRowKey,
   type AnalyticsSpendSource,
-  type AnalyticsSpendSourceEntry,
+  getAnalyticsWindowDates,
+  getSourceRowKey,
+  getTurnErrorRate,
 } from "@open-inspect/shared/types/analytics";
 import type { SpawnSource } from "@open-inspect/shared/types/sessions";
+
+export {
+  getAnalyticsWindowDates,
+  getAutomationRunFailureRate,
+  getErrorRateChange,
+  getMonthlySpendRunRate,
+  getReliabilityTotals,
+  getSourceRowKey,
+  getSpendChange,
+  getSubscriptionShare,
+  getTurnErrorRate,
+  getWindowSpend,
+  RUN_RATE_DAYS,
+  RUN_RATE_PERIOD_DAYS,
+} from "@open-inspect/shared/types/analytics";
 
 export const ANALYTICS_REFRESH_INTERVAL_MS = 30_000;
 
@@ -76,7 +95,14 @@ export const ANALYTICS_SPEND_SOURCE_COLORS: Record<AnalyticsSpendSource, string>
   agent: "var(--chart-7)",
 };
 
-export const ANALYTICS_TABS = ["overview", "usage", "cost", "pull-requests", "people"] as const;
+export const ANALYTICS_TABS = [
+  "overview",
+  "usage",
+  "cost",
+  "pull-requests",
+  "people",
+  "reliability",
+] as const;
 export type AnalyticsTab = (typeof ANALYTICS_TABS)[number];
 
 export const ANALYTICS_TAB_LABELS: Record<AnalyticsTab, string> = {
@@ -85,6 +111,7 @@ export const ANALYTICS_TAB_LABELS: Record<AnalyticsTab, string> = {
   cost: "Cost",
   "pull-requests": "Pull requests",
   people: "People",
+  reliability: "Reliability",
 };
 
 /** Sessions without a recorded user share this key in breakdowns and the timeseries. */
@@ -148,8 +175,6 @@ const COMPACT_FORMATTER = new Intl.NumberFormat("en-US", {
   notation: "compact",
   maximumFractionDigits: 1,
 });
-
-const DAY_MS = 86_400_000;
 
 function parseAnalyticsDate(value: string): Date | null {
   const date = new Date(`${value}T00:00:00Z`);
@@ -294,21 +319,6 @@ export function formatAnalyticsLongDuration(durationMs: number): string {
   return formatAnalyticsDuration(durationMs);
 }
 
-/**
- * Every UTC day the window touches, oldest first. The API omits days without
- * activity, so series built on these dates plot quiet days as zero.
- */
-export function getAnalyticsWindowDates(
-  window: Pick<AnalyticsDashboardResponse["window"], "startAt" | "endAt">
-): string[] {
-  const dates: string[] = [];
-  const lastDay = Math.floor((window.endAt - 1) / DAY_MS);
-  for (let day = Math.floor(window.startAt / DAY_MS); day <= lastDay; day++) {
-    dates.push(new Date(day * DAY_MS).toISOString().slice(0, 10));
-  }
-  return dates;
-}
-
 export interface DailySessionCount {
   date: string;
   sessions: number;
@@ -393,18 +403,6 @@ export function getSessionsBySource(
     .sort((a, b) => b.sessions - a.sessions || a.source.localeCompare(b.source));
 }
 
-/** Share of sessions billed through a connected subscription; their costs are model-price equivalents. */
-export function getSubscriptionShare(
-  providerEntries: readonly AnalyticsBreakdownEntry[]
-): number | null {
-  const sessions = providerEntries.reduce((sum, entry) => sum + entry.sessions, 0);
-  const subscribed = providerEntries.reduce(
-    (sum, entry) => sum + (entry.subscriptionSessions ?? 0),
-    0
-  );
-  return sessions > 0 ? subscribed / sessions : null;
-}
-
 /**
  * The owner every repository key shares, so rows can show just the name. Owners
  * can be nested namespaces, so the name is whatever follows the last slash.
@@ -433,27 +431,42 @@ export function getDailySpendBySource(dashboard: AnalyticsDashboardResponse): Da
   });
 }
 
-export const RUN_RATE_DAYS = 7;
-export const RUN_RATE_PERIOD_DAYS = 30;
-
-export function getMonthlySpendRunRate(dashboard: AnalyticsDashboardResponse): number {
-  const today = new Date(dashboard.window.endAt).toISOString().slice(0, 10);
-  const completeDays = getDailySpendBySource(dashboard)
-    .filter((day) => day.date < today)
-    .slice(-RUN_RATE_DAYS);
-  const spend = completeDays.reduce((sum, day) => sum + getDaySpend(day), 0);
-  return completeDays.length > 0 ? (spend / completeDays.length) * RUN_RATE_PERIOD_DAYS : 0;
-}
-
 export function getDaySpend(day: DailySpend): number {
   return ANALYTICS_SPEND_SOURCES.reduce((sum, source) => sum + day[source], 0);
 }
 
-export function getSpendChange(entry: Pick<AnalyticsSpendSourceEntry, "cost" | "previousCost">) {
-  return entry.previousCost > 0 ? (entry.cost - entry.previousCost) / entry.previousCost : null;
-}
-
-export function getSpendSourceLabel(entry: AnalyticsSpendSourceEntry): string {
+export function getSpendSourceLabel(entry: AnalyticsSourceRowKey): string {
   if (entry.source !== "automation") return ANALYTICS_SPEND_SOURCE_LABELS[entry.source];
   return entry.automationName ?? "Deleted automation";
+}
+
+/** "3.6%" below 10% and "12%" above: small error rates need the decimal to compare. */
+export function formatAnalyticsErrorRate(value: number | null): string {
+  if (value === null) return "—";
+  const percent = value * 100;
+  return percent > 0 && percent < 10 ? `${percent.toFixed(1)}%` : `${Math.round(percent)}%`;
+}
+
+export type DailyErrorRate = { date: string } & Partial<Record<AnalyticsSpendSource, number>>;
+
+/** Each window day's error rate per source; a source without turns that day has no point. */
+export function getDailyErrorRateBySource(dashboard: AnalyticsDashboardResponse): DailyErrorRate[] {
+  const byDate = new Map(dashboard.reliability.daily.map((point) => [point.date, point.sources]));
+  return getAnalyticsWindowDates(dashboard.window).map((date) => {
+    const day: DailyErrorRate = { date };
+    for (const [source, outcomes] of Object.entries(byDate.get(date) ?? {})) {
+      const rate = outcomes ? getTurnErrorRate(outcomes) : null;
+      if (rate !== null) day[source as AnalyticsSpendSource] = rate;
+    }
+    return day;
+  });
+}
+
+/** The reliability row for the same source (or automation) as a spend row. */
+export function findReliabilitySource(
+  dashboard: AnalyticsDashboardResponse,
+  entry: AnalyticsSourceRowKey
+): AnalyticsReliabilitySourceEntry | undefined {
+  const key = getSourceRowKey(entry);
+  return dashboard.reliability.sources.find((candidate) => getSourceRowKey(candidate) === key);
 }

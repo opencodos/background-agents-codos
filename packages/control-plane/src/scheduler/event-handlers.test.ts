@@ -22,7 +22,6 @@ import {
   SlackBotTriggerPolicy,
 } from "./slack-bot-trigger-policy";
 import { WebhookEventHandler, type WebhookEventHandlerDeps } from "./webhook-event-handler";
-import { DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS } from "@open-inspect/shared/types/automations";
 
 const automation: AutomationRow = {
   id: "auto-1",
@@ -36,7 +35,6 @@ const automation: AutomationRow = {
   model: TEST_MODELS.default,
   reasoning_effort: null,
   enabled: 1,
-  max_concurrent_runs: DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS,
   next_run_at: null,
   consecutive_failures: 0,
   created_by: "author-1",

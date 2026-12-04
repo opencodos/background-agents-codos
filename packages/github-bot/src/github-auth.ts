@@ -7,51 +7,9 @@ const collaboratorPermissionResponseSchema = z.object({
   permission: z.string(),
 });
 
-const pullRequestSnapshotResponseSchema = z.object({
-  head: z.object({ sha: z.string() }),
-  state: z.string(),
-  draft: z.boolean(),
-});
-
 const installationTokenResponseSchema = z.object({
   token: z.string(),
 });
-
-const combinedStatusResponseSchema = z.object({
-  total_count: z.number().optional(),
-  statuses: z.array(z.object({ context: z.string(), state: z.string() })),
-});
-
-/** Largest page the combined status endpoint serves: one entry per context. */
-const COMBINED_STATUS_PAGE_SIZE = 100;
-/** GitHub rejects a commit status description longer than this. */
-export const COMMIT_STATUS_DESCRIPTION_MAX_CHARS = 140;
-
-export const REVIEW_STATUS_CONTEXT = "open-inspect";
-export const REVIEW_PENDING_DESCRIPTION = "Review in progress";
-export const REVIEW_COMPLETED_DESCRIPTION = "Review completed";
-export const REVIEW_START_FAILED_DESCRIPTION = "Review failed to start";
-export const REVIEW_STALE_DESCRIPTION = "Review skipped: PR changed before submission";
-/** Terminal status for the head a newer push replaced, so its pending status does not outlive it. */
-export const REVIEW_SUPERSEDED_DESCRIPTION = "Superseded by a newer commit";
-/**
- * Terminal status for a head whose review was declined because the PR already carries a standing
- * approval. Posted so the skip is visible on the commit, and so a repository that requires this
- * context does not wait forever on a review that was deliberately never started.
- */
-export const REVIEW_SKIPPED_APPROVED_DESCRIPTION = "Skipped — PR already approved";
-/**
- * Terminal status for a review session that ended without publishing its verdict and left no
- * reason of its own. "Pending" is written when a review starts, so an ending that never replaces it
- * would leave the status pending forever: indistinguishable from a review still in progress.
- */
-export const REVIEW_NOT_PUBLISHED_DESCRIPTION = "Review did not publish — push again to retry";
-/**
- * Prefix of the terminal status for a review whose session ended without finishing — timed out,
- * cancelled, or lost its sandbox. The session's own reason follows it, so the commit says the
- * review process died rather than that the review found a problem.
- */
-export const REVIEW_DID_NOT_FINISH_PREFIX = "Review did not finish: ";
 
 export interface GitHubAppConfig {
   appId: string;
@@ -59,31 +17,6 @@ export interface GitHubAppConfig {
   installationId: string;
   /** User-Agent header sent on outbound GitHub API requests. */
   userAgent?: string;
-}
-
-export type CommitStatusPostResult =
-  { ok: true } | { ok: false; status?: number; permanent: boolean; error: string };
-
-/**
- * Whether GitHub refused a request in a way a retry will not fix: the installation lacks the
- * permission (403), or the repository or commit is gone (404, 422). A 403 that is a rate limit is
- * not permanent. A primary limit sets `retry-after` or exhausts `x-ratelimit-remaining`, but a
- * secondary limit can do neither, so a 403 whose body names a rate limit (or abuse detection, its
- * older wording) is never permanent either.
- */
-export async function isPermanentGitHubRejection(response: Response): Promise<boolean> {
-  if (response.status === 404 || response.status === 422) return true;
-  if (response.status !== 403) return false;
-  if (
-    response.headers.has("retry-after") ||
-    response.headers.get("x-ratelimit-remaining") === "0"
-  ) {
-    return false;
-  }
-  // Only a body that was read and names no rate limit is evidence of a permission refusal: an
-  // unreadable one could be a secondary rate limit, so it stays retryable.
-  const body = await response.text().catch(() => null);
-  return body !== null && !/rate limit|abuse/i.test(body);
 }
 
 function base64UrlEncode(input: Uint8Array | string): string {
@@ -271,239 +204,98 @@ export async function postIssueComment(
   }
 }
 
+export type CommitStatusState = "pending" | "success" | "failure" | "error";
+
+function githubJsonHeaders(token: string, userAgent: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": userAgent,
+  };
+}
+
+/** Write a commit status. Returns the HTTP status, or null when the request did not complete. */
 export async function postCommitStatus(
   token: string,
-  owner: string,
-  repo: string,
-  sha: string,
-  status: {
-    state: "error" | "failure" | "pending" | "success";
+  params: {
+    repositoryPath: string;
+    sha: string;
+    state: CommitStatusState;
     context: string;
     description: string;
-    targetUrl?: string;
+    targetUrl: string;
   },
   userAgent: string = DEFAULT_APP_NAME
-): Promise<CommitStatusPostResult> {
-  const body = {
-    state: status.state,
-    context: status.context,
-    description: status.description,
-    ...(status.targetUrl ? { target_url: status.targetUrl } : {}),
-  };
-
+): Promise<number | null> {
   try {
     const response = await fetch(
-      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/statuses/${encodeURIComponent(sha)}`,
+      `https://api.github.com/repos/${params.repositoryPath}/statuses/${params.sha}`,
       {
         method: "POST",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": userAgent,
-        },
-        body: JSON.stringify(body),
+        headers: githubJsonHeaders(token, userAgent),
+        body: JSON.stringify({
+          state: params.state,
+          context: params.context,
+          description: params.description,
+          target_url: params.targetUrl,
+        }),
         signal: AbortSignal.timeout(GITHUB_API_REQUEST_TIMEOUT_MS),
       }
     );
-    if (response.ok) return { ok: true };
-    return {
-      ok: false,
-      status: response.status,
-      permanent: await isPermanentGitHubRejection(response),
-      error: `GitHub API returned ${response.status}`,
-    };
-  } catch (error) {
-    return {
-      ok: false,
-      permanent: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
+    await response.body?.cancel();
+    return response.status;
+  } catch {
+    return null;
   }
 }
 
-export type ReviewStatusStateResult =
-  { ok: true; state: string | null } | { ok: false; permanent: boolean; error: string };
+const commitStatusesResponseSchema = z.array(
+  z.object({ context: z.string(), state: z.string(), target_url: z.string().nullable() })
+);
 
-/**
- * Read the current state of the review's own status context on a commit, or null when the commit
- * carries none. Uses the combined status endpoint, which reports only the latest status per
- * context — `/statuses` lists every write, so a verdict can fall off its first page — and pages
- * through it, since it serves at most 100 contexts per page.
- */
-export async function getReviewStatusState(
-  token: string,
-  owner: string,
-  repo: string,
-  sha: string,
-  userAgent: string = DEFAULT_APP_NAME
-): Promise<ReviewStatusStateResult> {
-  const statusUrl = `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(sha)}/status?per_page=${COMBINED_STATUS_PAGE_SIZE}`;
-  try {
-    for (let page = 1; ; page += 1) {
-      const response = await fetch(page === 1 ? statusUrl : `${statusUrl}&page=${page}`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": userAgent,
-        },
-        signal: AbortSignal.timeout(GITHUB_API_REQUEST_TIMEOUT_MS),
-      });
-      if (!response.ok) {
-        return {
-          ok: false,
-          permanent: await isPermanentGitHubRejection(response),
-          error: `GitHub API returned ${response.status}`,
-        };
-      }
-      const parsed = combinedStatusResponseSchema.safeParse(await response.json());
-      if (!parsed.success) {
-        return { ok: false, permanent: false, error: "invalid response" };
-      }
-      const { statuses, total_count: totalCount } = parsed.data;
-      const status = statuses.find((s) => s.context === REVIEW_STATUS_CONTEXT);
-      if (status) return { ok: true, state: status.state };
-      const lastPage =
-        statuses.length < COMBINED_STATUS_PAGE_SIZE ||
-        (totalCount !== undefined && page * COMBINED_STATUS_PAGE_SIZE >= totalCount);
-      if (lastPage) return { ok: true, state: null };
-    }
-  } catch (error) {
-    return {
-      ok: false,
-      permanent: false,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
-}
+/** Statuses of one commit read per page: GitHub lists them newest first. */
+const COMMIT_STATUS_READ_PAGE_SIZE = 100;
 
-export type PullRequestSnapshotResult =
-  { ok: true; headSha: string; state: string; draft: boolean } | { ok: false; error: string };
+/** Pages read before giving up: GitHub caps a commit at 1000 statuses, so this reaches them all. */
+const COMMIT_STATUS_READ_MAX_PAGES = 10;
 
-/**
- * Fetch the PR's current head sha, state, and draft flag directly from
- * GitHub — used as a freshness check immediately before starting (or
- * re-verifying) a review, since the webhook payload can lag reality.
- */
-export async function getPullRequestSnapshot(
-  token: string,
-  owner: string,
-  repo: string,
-  number: number,
-  userAgent: string = DEFAULT_APP_NAME
-): Promise<PullRequestSnapshotResult> {
-  try {
-    const response = await fetch(
-      `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}`,
-      {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": userAgent,
-        },
-        signal: AbortSignal.timeout(GITHUB_API_REQUEST_TIMEOUT_MS),
-      }
-    );
-    if (!response.ok) {
-      return { ok: false, error: `GitHub API returned ${response.status}` };
-    }
-    const parsed = pullRequestSnapshotResponseSchema.safeParse(await response.json());
-    if (!parsed.success) {
-      return { ok: false, error: "invalid response" };
-    }
-    return {
-      ok: true,
-      headSha: parsed.data.head.sha,
-      state: parsed.data.state,
-      draft: parsed.data.draft,
-    };
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
-  }
+export interface LatestCommitStatus {
+  state: string;
+  targetUrl: string | null;
 }
 
 /**
- * States a review can carry that change a PR's standing approval. `COMMENTED`
- * and `PENDING` are deliberately absent: GitHub does not let either clear an
- * earlier approval, so they must not overwrite a reviewer's latest verdict.
+ * The newest status `context` has on a commit: null when the commit has none, undefined when a
+ * page could not be read. Other contexts' statuses written since push it down the newest-first
+ * listing, so later pages are read until it is found.
  */
-const APPROVAL_BEARING_REVIEW_STATES = new Set(["APPROVED", "CHANGES_REQUESTED", "DISMISSED"]);
-
-const REVIEWS_PAGE_SIZE = 100;
-/**
- * Cap on review pages walked per PR. Approval is decided from each reviewer's
- * latest verdict, so the pages that matter are the last ones — but the API
- * only lists oldest-first. A PR with more reviews than this is pathological;
- * bounding the walk keeps one PR from burning the whole request budget.
- */
-const REVIEWS_MAX_PAGES = 10;
-
-const pullRequestReviewSchema = z.object({
-  user: z.object({ login: z.string() }).nullable().optional(),
-  state: z.string(),
-});
-const pullRequestReviewsResponseSchema = z.array(pullRequestReviewSchema);
-
-export type PullRequestApprovalResult =
-  { ok: true; approved: boolean } | { ok: false; error: string };
-
-/**
- * Whether the PR currently carries at least one standing approval.
- *
- * GitHub reports every review ever submitted, so approval is not "an APPROVED
- * row exists" — it is each reviewer's *latest* approval-bearing verdict being
- * APPROVED. A later CHANGES_REQUESTED from the same reviewer overrides their
- * approval, and a dismissal rewrites the row's state to DISMISSED.
- */
-export async function getPullRequestApproval(
+export async function readLatestCommitStatus(
   token: string,
-  owner: string,
-  repo: string,
-  number: number,
+  params: { repositoryPath: string; sha: string; context: string },
   userAgent: string = DEFAULT_APP_NAME
-): Promise<PullRequestApprovalResult> {
-  const latestVerdictByReviewer = new Map<string, string>();
+): Promise<LatestCommitStatus | null | undefined> {
   try {
-    for (let page = 1; page <= REVIEWS_MAX_PAGES; page++) {
+    for (let page = 1; page <= COMMIT_STATUS_READ_MAX_PAGES; page++) {
       const response = await fetch(
-        `https://api.github.com/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}/reviews?per_page=${REVIEWS_PAGE_SIZE}&page=${page}`,
+        `https://api.github.com/repos/${params.repositoryPath}/commits/${params.sha}/statuses?per_page=${COMMIT_STATUS_READ_PAGE_SIZE}&page=${page}`,
         {
-          headers: {
-            Authorization: `Bearer ${token}`,
-            Accept: "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": userAgent,
-          },
+          headers: githubJsonHeaders(token, userAgent),
           signal: AbortSignal.timeout(GITHUB_API_REQUEST_TIMEOUT_MS),
         }
       );
       if (!response.ok) {
-        return { ok: false, error: `GitHub API returned ${response.status}` };
+        await response.body?.cancel();
+        return undefined;
       }
-      const parsed = pullRequestReviewsResponseSchema.safeParse(await response.json());
-      if (!parsed.success) {
-        return { ok: false, error: "invalid response" };
-      }
-
-      // The API lists reviews oldest-first, so a later page's verdict always
-      // supersedes an earlier one for the same reviewer.
-      for (const review of parsed.data) {
-        const login = review.user?.login;
-        if (!login) continue; // a deleted account's review carries no reviewer to attribute it to
-        if (!APPROVAL_BEARING_REVIEW_STATES.has(review.state)) continue;
-        latestVerdictByReviewer.set(login, review.state);
-      }
-
-      if (parsed.data.length < REVIEWS_PAGE_SIZE) break;
+      const parsed = commitStatusesResponseSchema.safeParse(await response.json());
+      if (!parsed.success) return undefined;
+      const latest = parsed.data.find((status) => status.context === params.context);
+      if (latest) return { state: latest.state, targetUrl: latest.target_url };
+      if (parsed.data.length < COMMIT_STATUS_READ_PAGE_SIZE) return null;
     }
-  } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    return null;
+  } catch {
+    return undefined;
   }
-
-  for (const verdict of latestVerdictByReviewer.values()) {
-    if (verdict === "APPROVED") return { ok: true, approved: true };
-  }
-  return { ok: true, approved: false };
 }

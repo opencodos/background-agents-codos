@@ -3,18 +3,20 @@
 A stateless Cloudflare Worker that translates GitHub webhook events into Open-Inspect coding agent
 sessions. It provides two capabilities:
 
-1. **Code Review** — Review non-draft PRs when they open, reopen, become ready, or receive a new
-   commit, then submit structured feedback.
+1. **Code Review** — Review newly opened PRs when auto-review is enabled and submit structured
+   feedback.
 2. **Comment-Triggered Actions** — @mention the bot in a PR comment; it reads the PR context and
    responds with analysis, a summary comment, or a review-thread reply.
 
 For day-to-day usage, see the user-facing
 [GitHub integration guide](../../docs/integrations/GITHUB.md).
 
-The bot is a **webhook-to-session translator** — it verifies webhooks, posts a pending
-`open-inspect` commit status and an acknowledgment reaction, creates a session through the control
-plane, and sends a prompt. The agent in the sandbox posts the review and replaces the pending status
-with a successful status linked to that review.
+The bot is a **webhook-to-session translator** — it verifies webhooks, posts an acknowledgment
+reaction, creates a session via the control plane, and sends a prompt. For a review request or
+auto-review it also writes a `pending` `open-inspect/review` commit status on the PR head, which the
+control plane replaces when the review prompt ends (see
+[Review Status](../../docs/integrations/GITHUB.md#review-status)). The agent in the sandbox handles
+all GitHub interaction (posting reviews, comments, pushing code) directly using the `gh` CLI.
 
 Webhook deliveries are deduplicated with Cloudflare KV using `X-GitHub-Delivery`, so GitHub retries
 and manual redeliveries do not create duplicate sessions.
@@ -51,14 +53,16 @@ strict cross-region lock.
 
 Key design decisions:
 
-- **Results from the sandbox, endings from the control plane**: The bot calls the control plane to
-  create sessions and send prompts, and the agent posts results to GitHub directly from the sandbox.
-  The calls back are the control plane's `GITHUB_BOT` binding to `POST /callbacks/complete`, sent
-  when a review session's turn ends, and to `POST /callbacks/review-close-out`, sent by its reaper
-  to retry a close-out, so the bot can close out a status the agent never replaced (see
-  [Review Close-Out](#review-close-out)).
+- **Unidirectional service binding**: The bot calls the control plane to create sessions and send
+  prompts. There is no reverse binding — the agent posts results to GitHub directly from the
+  sandbox.
 - **No session reuse**: Every non-duplicate webhook delivery creates a fresh session. Delivery
   dedupe is handled separately in KV using `X-GitHub-Delivery`.
+- **Replacing an earlier review**: A new auto-review or review request becomes the PR's current
+  review, and the control plane attempts to cancel the previous review session. This is best effort:
+  the previous session may finish a turn already underway, or keep running if its cancel fails
+  (retried on the PR's next review). Mention sessions are independent: they neither cancel reviews
+  nor are cancelled by them.
 - **No PR context fetching**: The bot only uses metadata already in the webhook payload. The agent
   gathers additional context (diffs, prior comments, file contents) itself using `gh` CLI.
 
@@ -69,8 +73,7 @@ Terraform provisions the bot's Worker script, KV namespace and queues; the Cloud
 alongside the existing workers.
 
 **First deploy** (same pattern as the Slack bot): deploy with `ENABLE_SERVICE_BINDINGS=false`, then
-set it to `true` and deploy again to add the `CONTROL_PLANE` binding, and the control plane's
-`GITHUB_BOT` binding back to this worker.
+set it to `true` and deploy again to add the `CONTROL_PLANE` binding.
 
 ### Environment Bindings
 
@@ -80,6 +83,7 @@ set it to `true` and deploy again to add the `CONTROL_PLANE` binding, and the co
 | `AUTOFIX_QUEUE`              | Queue                 | Durable handoff for pull request feedback eligible for Autofix                      |
 | `CONTROL_PLANE`              | Service binding       | Fetcher to the control plane worker                                                 |
 | `DEPLOYMENT_NAME`            | Plain text            | Deployment identifier for logging                                                   |
+| `WEB_APP_URL`                | Plain text (optional) | Web app base URL that review statuses link to; unset writes no review status        |
 | `DEFAULT_MODEL`              | Plain text            | Model ID for new sessions (e.g., `anthropic/claude-haiku-5-5`)                      |
 | `GITHUB_BOT_USERNAME`        | Plain text            | Bot's GitHub login (e.g., `my-app[bot]`) for @mention detection and loop prevention |
 | `GITHUB_REVIEWER_USERNAME`   | Plain text (optional) | Reviewer App login (e.g., `my-reviewer[bot]`); unset uses the main App              |
@@ -95,8 +99,8 @@ set it to `true` and deploy again to add the `CONTROL_PLANE` binding, and the co
 The GitHub bot uses the same repository permissions configured for the main GitHub App setup. In
 particular, it requires:
 
-**Permissions**: `Commit statuses: Read & write`, `Pull requests: Read & write`,
-`Issues: Read & write`
+**Permissions**: `Pull requests: Read & write`, `Issues: Read & write`, and optionally
+`Commit statuses: Read & write` for the review status
 
 The control plane does not need Issues permission to label session-created pull requests; the
 required `Pull requests: Read & write` permission authorizes those label operations. See the
@@ -122,22 +126,18 @@ login, such as `my-reviewer[bot]`. See the
 
 The control plane holds the reviewer's App credentials and brokers its installation token through
 the sandbox-authenticated `GET /sessions/:id/review-token` route. The bot receives only
-`GITHUB_REVIEWER_USERNAME`. Only the sessions it creates for a review request or auto-review — the
-fenced ones, whose `githubReview` fence marks them as review sessions — may fetch the token, never a
-PR-comment or review-thread session, and only while the session is processing the bot's own review
-prompt, so a collaborator's follow-up prompt in the same session cannot mint it. The review's
-submission script fetches the token for the PR's repository (`?repository=<owner>/<name>`, which the
-control plane checks against the repository the review is fenced to; a request without it, from a
-script that predates the parameter, gets the fenced repository's token) while it holds the PR's
-submission lease, which the control plane also requires (checking it again after minting, so a lease
-lost during the token exchange returns no token), just before the review POST, and sets `GH_TOKEN`
-for that command alone. Status writes and the lease keep their existing credential. No reviewer App
-means no token fetch and a self-authored PR still gets `COMMENT`. The same self-review check applies
-to the reviewer App if it authored the PR. With a reviewer login set, any token-fetch failure
-(including the route's 404 when the control plane lacks some reviewer credential, or an empty token)
-releases the lease and writes nothing; the review's close-out then terminalizes its pending status,
-and the prompt forbids resubmitting under any other credential and has the agent report the failure
-instead. The control plane mints the token with only the `pull_requests: write` permission.
+`GITHUB_REVIEWER_USERNAME`, and marks the sessions it creates for a review request or auto-review
+with `githubReview: true` — only those may fetch the token, never a PR-comment or review-thread
+session, and only while the session is processing the bot's own review prompt, so a collaborator's
+follow-up prompt in the same session cannot mint it. The prompt fetches the token for the PR's
+repository (`?repository=<owner>/<name>`, which the control plane checks against the session's
+repositories) before the review POST and sets `GH_TOKEN` for that command alone. Other calls retain
+their existing credential. No reviewer App means no token fetch and a self-authored PR still gets
+`COMMENT`. The same self-review check applies to the reviewer App if it authored the PR. With a
+reviewer login set, any token-fetch failure (including the route's 404 when the control plane lacks
+some reviewer credential) stops the review: the prompt forbids resubmitting under any other
+credential and has the agent report the failure instead. The control plane mints the token with only
+the `pull_requests: write` permission.
 
 ### Sandbox Prerequisites
 
@@ -155,12 +155,12 @@ access model and can authenticate auxiliary private repos on the configured SCM 
 
 ## Webhook Events
 
-| Event                         | Action                                                  | Trigger                       | Handler                          |
-| ----------------------------- | ------------------------------------------------------- | ----------------------------- | -------------------------------- |
-| `pull_request`                | `opened`, `reopened`, `synchronize`, `ready_for_review` | Non-draft PR review lifecycle | `handlePullRequestReviewTrigger` |
-| `pull_request`                | `review_requested`                                      | Compatibility event path      | `handleReviewRequested`          |
-| `issue_comment`               | `created`                                               | @mention in a PR comment      | `handleIssueComment`             |
-| `pull_request_review_comment` | `created`                                               | @mention in a review thread   | `handleReviewComment`            |
+| Event                         | Action             | Trigger                     | Handler                   |
+| ----------------------------- | ------------------ | --------------------------- | ------------------------- |
+| `pull_request`                | `opened`           | Non-draft PR opened         | `handlePullRequestOpened` |
+| `pull_request`                | `review_requested` | Compatibility event path    | `handleReviewRequested`   |
+| `issue_comment`               | `created`          | @mention in a PR comment    | `handleIssueComment`      |
+| `pull_request_review_comment` | `created`          | @mention in a review thread | `handleReviewComment`     |
 
 All events are processed asynchronously via `executionCtx.waitUntil()`. The webhook endpoint
 responds after signature verification, delivery dedupe, and the Autofix queue handoff for eligible
@@ -169,94 +169,35 @@ processing.
 
 ### Handler Flows
 
-**Pull Request Review Trigger (Auto-Review):**
+**Pull Request Opened (Auto-Review):**
 
-1. Check `pull_request.draft` — skip draft PRs.
-2. Apply the configured trigger-user gate. An event whose sender is the webhook App itself (a PR it
-   opened, a push to its own branch) bypasses both caller gates: an allowlist never names the bot,
-   and the collaborator-permission lookup 404s for a `[bot]` login.
-3. On any action but `opened`, read the PR's reviews. If a reviewer's latest verdict is a standing
-   approval, stand down and skip. First re-read the PR as step 5 does; when the head, state, or
-   draft flag no longer match the event, do nothing and skip (a delayed event must not act on a
-   newer head's review). Otherwise claim a generation (so no running review can take the submission
-   lease again), post `success` ("Skipped — PR already approved") on the head if its status is
-   pending or absent, then sweep, naming the repository, so the review of a replaced head is closed
-   out under the lease. The skip is the one terminal status written without the lease; a same-head
-   writer that already held the lease when the claim landed can still overwrite it. If the claim
-   fails, or the head's status cannot be read or the skip written, it does not sweep and reviews as
-   normal instead, releasing any claim it took first, so the head is never left without a status and
-   the previous review stays eligible to publish if the fallback cannot start. An unreadable
-   approval state likewise fails open and reviews as normal.
-4. Post an eyes reaction on the PR.
-5. Re-read the PR from GitHub and skip when the head SHA, state, or draft flag no longer match the
-   webhook payload. This runs as the last step before the claim, so the narrowest possible window
-   remains in which a push or close can outrank the snapshot.
-6. Claim the next review generation for the PR from the control plane.
-7. Create a session through the control plane, fenced on that generation. A 409 without a refusal
-   code means a newer trigger already won, and the handler skips. Any other failure releases the
-   claim — conditionally, so a newer claim is never disturbed — and then a team refusal
-   (`not_member`, `target_team_missing_grant`, `team_archived`) is explained in a PR comment and
-   skipped, while anything else is rethrown.
-8. Sweep and cancel review sessions for the PR that hold an older generation, naming the repository.
-   An older review whose head a push replaced keeps its fence row with a close-out request, so its
-   pending status is closed out like any other ending (see [Review Close-Out](#review-close-out)).
-9. Post a pending `open-inspect` status on `pull_request.head.sha`, holding the PR's submission
-   lease (`POST /internal/github-reviews/start-marker`). The lease is granted on the agent's terms,
-   only while this review is still the PR's latest and its turn has not been closed out, but for 30
-   seconds instead of the submission lease's 2 minutes: the review's own agent may reach submission
-   right behind it. A `409` (superseded, or already closed out) writes nothing. A `423` (another
-   holder's lease is live) is retried for up to 5 seconds; after that, or when the control plane
-   fails or has not answered within those 5 seconds, the review runs without a start marker. The
-   lease is released once GitHub has settled the write, by landing it or refusing it with a 4xx; a
-   release still unanswered after 2 seconds is given up, leaving the lease to expire. After a 5xx, a
-   transport error or a timeout the write may still land, so the lease is kept until it expires. No
-   close-out of this review then reads the head while its start marker may still land, given that
-   GitHub lands a write within the bot's request timeout or never: the same assumption behind a
-   close-out never starting its write with less than a request timeout plus 5 seconds of its lease
-   left.
-10. Send the code review prompt. Its submission step is one shell script that first takes the PR's
-    submission lease from the control plane: a 423 (another holder's lease is live) is retried for
-    up to 100 seconds, and a 409 (superseded, or the turn was already closed out) exits without
-    writing. Holding the lease, the script re-checks the PR; if the head, state, or draft flag
-    changed, it posts `error` ("Review skipped: PR changed before submission") and stops. Otherwise
-    it fetches the reviewer App's token when one is configured, posts the review, then replaces the
-    status with `success` linked to that review. It releases the lease either way, and writes no
-    status on any other failure: the review's close-out does. Reviews of PRs opened by whichever App
-    submits them use `COMMENT`, because GitHub does not allow pull request authors to approve their
-    own PRs.
-
-If the control plane rejects the prompt (a 4xx), the handler requests the session's close-out
-itself, with "Review failed to start" as its description. A transport failure or 5xx is ambiguous
-(the prompt may have arrived), so it records nothing and leaves the review to the control plane's
-reaper, as it does when the close-out request itself fails: the session is created with the PR's
-repository on its fence row, and a latest review that has no close-out after 10 minutes gets a
-provisional "Review failed to start" marker, and then its session is asked to archive itself as an
-unprompted draft (so no prompt can start it). While the marker is provisional the agent's lease
-request gets 423 (wait), and no close-out is granted. The marker is withdrawn if the session turns
-out to hold a prompt or to be active; otherwise it becomes a close-out request and runs like any
-other. A lost archive answer leaves it provisional, and the next tick asks again.
+1. Check `pull_request.draft` — skip draft PRs
+2. Apply the configured trigger-user gate — bot-created PRs are reviewed when the bot login is
+   explicitly listed in `allowedTriggerUsers`
+3. Post eyes reaction on the PR (fire-and-forget)
+4. Create session via control plane
+5. Record the session as the PR's current review (`POST /github/reviews/supersede`, actorless). The
+   control plane best-effort cancels the previous review session for the same PR and retries any
+   earlier cancel that failed. A failure here is logged and does not stop the review.
+6. Send code review prompt (includes PR metadata + `gh` CLI instructions). If the prompt is refused
+   because a newer review already displaced this session (`review_superseded` or
+   `SESSION_NOT_PROMPTABLE`), the handler skips. Reviews of the bot's own PRs use `COMMENT` unless a
+   separate reviewer App submits the review, because GitHub does not allow pull request authors to
+   approve their own PRs.
 
 **Review Requested (compatibility path):**
 
-This is how a person asks for a fresh review without pushing: GitHub's re-request button on a PR the
-bot reviewed. When a second App submits the reviews (`GITHUB_REVIEWER_USERNAME`), GitHub lists that
-App as the reviewer, so the button names it rather than the webhook App; both logins are accepted.
+This handler serves GitHub's re-request button on a PR the bot has already reviewed. When a second
+App submits the reviews (`GITHUB_REVIEWER_USERNAME`), GitHub lists that App as the PR's reviewer, so
+its re-request button names that App rather than the webhook App; both logins are accepted.
 
 1. Check `requested_reviewer.login` matches `GITHUB_BOT_USERNAME` or `GITHUB_REVIEWER_USERNAME`
-   (case-insensitive) — return early if not.
-2. Post an eyes reaction on the PR.
-3. Resolve the owning team through the control plane's GitHub route lookup, as mentions do (the
-   auto-review path stays workspace-owned and skips it). A failed lookup throws so the delivery is
-   retried.
-4. Run the same freshness check, generation claim, fenced session creation (with conditional claim
-   release on failure), and stale-review sweep as the auto-review path.
-5. Post the pending `open-inspect` status on `pull_request.head.sha` under the lease, as step 9
-   above.
-6. Send the code review prompt, which posts the successful status after the review. As with
-   auto-review, reviews of the submitting App's own PRs use `COMMENT`.
-
-In both review flows, a review that ends without replacing its pending status is closed out by the
-bot (see [Review Close-Out](#review-close-out)).
+   (case-insensitive) — return early if not
+2. Post eyes reaction on the PR (fire-and-forget)
+3. Create session via control plane
+4. Record the session as the PR's current review and cancel the previous one, as for auto-review
+5. Send code review prompt (includes PR metadata + `gh` CLI instructions). As with auto-review,
+   reviews of the bot's own PRs use `COMMENT`.
 
 **Issue Comment:**
 
@@ -267,46 +208,6 @@ bot (see [Review Close-Out](#review-close-out)).
 
 **Review Comment:** Same as issue comment, but the prompt additionally includes `filePath`,
 `diffHunk`, and `commentId` for thread-specific context and reply threading.
-
-### Review Close-Out
-
-Every terminal `open-inspect` status is written by the holder of its PR's submission lease: the
-review's agent (its `success`, or the stale-PR `error`), or a close-out holding the lease as
-`close-out:<sessionId>:<nonce>` — a fresh id per grant. A close-out replaces only a status that is
-still `pending`. The handler's `pending` start marker holds the same lease while it is written, as
-`start-marker:<sessionId>:<nonce>`.
-
-A review prompt carries a `github` callback context naming the PR and the head SHA its pending
-status sits on. When the session's turn ends — published, timed out as stuck, cancelled, or lost its
-sandbox — the control plane signs a completion callback with this bot's `SERVICE_AUTH_SECRET` and
-sends it to `POST /callbacks/complete`. The bot then:
-
-1. Requests the close-out (`POST /internal/github-reviews/close-out`) before acknowledging, and
-   answers 503 if the control plane cannot record it, so the callback is redelivered. The request is
-   stored on the session's fence row; from then on the agent can no longer take the lease.
-2. On `200` it holds the lease, named by the grant's `grantId`. `202` means another holder's lease
-   is live, or a superseded session is not yet confirmed cancelled; `409` means nothing is owed (a
-   newer admitted review of the same head owns the status, or it was already closed out). Neither
-   writes anything now: the control plane's reaper re-drives owed close-outs every minute through
-   `POST /callbacks/review-close-out`, least recently attempted first, until each is granted.
-3. After acknowledging, it reads the commit's `open-inspect` status (paging through the combined
-   status) and leaves a terminal one alone, and leaves a merged or closed PR alone. A commit with no
-   `open-inspect` status at all still gets the terminal write.
-4. Otherwise it posts `error`: "Superseded by a newer commit" for a review a push replaced;
-   `Review did not finish: <the session's reason>`; or "Review did not publish" for a turn that
-   ended successfully without replacing the status. It never starts that write with less than a
-   request timeout plus 5 seconds of the lease left.
-5. It finalizes its grant (`POST /internal/github-reviews/close-out/finalize` with the `grantId`):
-   `done` once GitHub shows a terminal status, which deletes the fence row, or `retry`, which
-   releases the lease and keeps the row for the reaper. Any failed status write is `retry`, logged
-   as an error. Either outcome acts only while that grant still holds the lease, so a late finalize
-   from an earlier attempt is a no-op.
-
-The reaper also records a close-out for a superseded review whose head no newer admitted review has
-taken over before retiring it, so a head a push replaced is closed out even when the successor's
-sweep never ran. Fence rows that owe no close-out are dropped after a day; a recorded close-out is
-retried for a week, then given up with an error log (never while a close-out holds the lease). A
-completion callback that fails both delivery attempts is never recorded; that status stays pending.
 
 ### Session Target
 
@@ -363,7 +264,6 @@ Two prompt templates in `src/prompts.ts`:
 - Run `gh pr diff` for the full diff
 - Submit a review via `gh api .../reviews`
 - Post inline comments via `gh api .../comments`
-- Emit applyable `suggestion` fences in inline comment bodies (see below)
 
 **`buildCommentActionPrompt`** — Includes the user's request (with @mention stripped) and
 instructions to:
@@ -371,28 +271,7 @@ instructions to:
 - Check prior conversation via `gh pr view --comments`
 - Make code changes and push, or respond with analysis
 - Post a summary comment via `gh api .../issues/{n}/comments`
-- Reply to a specific review thread (when `commentId` is present), optionally with an applyable
-  `suggestion` fence — the summary comment cannot carry one, since an issue comment has no line
-  anchor
-
-### Applyable Suggestions
-
-`buildSuggestionGuidelines` is shared by both prompts. A fenced `suggestion` block inside a
-**line-anchored** comment is what GitHub renders with a "Commit suggestion" button; the fence
-content replaces the anchored lines verbatim. Nothing in this package touches the GitHub API for it
-— the review schema in `buildCodeReviewPrompt` already carries `path`/`line`/`side` and a
-`commit_id`, so suggestions are entirely a property of each comment's `body`. The guidelines add
-`start_line`/`start_side` for range anchors and hold the agent to the constraints that make an
-applied suggestion safe: verbatim replacement, exact original indentation, no diff markers or
-placeholders, and range endpoints that both fall inside a diff hunk (an endpoint outside the diff
-rejects the whole review with HTTP 422). Because the sandbox has the head branch checked out, the
-agent is required to print the anchored lines and validate the patched file before emitting a fence,
-and to fall back to prose when it cannot — an applied suggestion is one click from merge.
-
-The review path carries suggestions safely because `/tmp/review.json` is a JSON file, not a shell
-argument. The thread-reply path in `buildCommentActionPrompt` therefore uses `-F body=@<file>`
-rather than an inline `-f body="…"`: a fence contains backticks, and backticks inside a
-double-quoted shell argument are command substitution.
+- Reply to a specific review thread (when `commentId` is present)
 
 The prompts embed only metadata from the webhook payload. The agent gathers everything else.
 

@@ -24,7 +24,6 @@ import {
 } from "./launch-admission-service";
 import type { CreateAutomationSessionInput, RunLaunch } from "./launch-contracts";
 import type { AutomationSessionTarget } from "../automation/session-target";
-import { DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS } from "@open-inspect/shared/types/automations";
 
 const automation: AutomationRow = {
   id: "auto-1",
@@ -38,7 +37,6 @@ const automation: AutomationRow = {
   model: TEST_MODELS.default,
   reasoning_effort: null,
   enabled: 1,
-  max_concurrent_runs: DEFAULT_AUTOMATION_MAX_CONCURRENT_RUNS,
   next_run_at: 0,
   consecutive_failures: 0,
   created_by: "author-1",

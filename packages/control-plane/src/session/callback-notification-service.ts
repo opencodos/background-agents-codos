@@ -1,8 +1,8 @@
 /**
- * CallbackNotificationService - Slack/Linear/GitHub bot callback notifications.
+ * CallbackNotificationService - Slack/Linear bot callback notifications.
  *
  * Extracted from SessionDO to reduce its size. Handles:
- * - Notifying originating clients (Slack, Linear, GitHub reviews) on execution completion
+ * - Notifying originating clients (Slack, Linear) on execution completion
  * - Throttled tool-call progress callbacks
  * - HMAC payload signing for callback authentication
  */
@@ -10,7 +10,8 @@
 import { computeHmacHex } from "@open-inspect/shared/auth";
 import {
   automationCallbackContextSchema,
-  githubReviewCompletionCallbackPayloadSchema,
+  githubReviewCallbackContextSchema,
+  type GitHubReviewCallbackContext,
   linearCompletionCallbackPayloadSchema,
   linearToolCallCallbackPayloadSchema,
   SLACK_ACTIVITY_REFRESH_KIND,
@@ -41,13 +42,20 @@ export interface CallbackServiceEnv {
   // destination's own.
   SERVICE_AUTH_SECRET_SLACK_BOT?: string;
   SERVICE_AUTH_SECRET_LINEAR_BOT?: string;
-  SERVICE_AUTH_SECRET_GITHUB_BOT?: string;
   SLACK_BOT?: FetchClient;
   LINEAR_BOT?: FetchClient;
-  GITHUB_BOT?: FetchClient;
 }
 
 export type AutomationRunCompletionHandler = (completion: AutomationRunCompletion) => Promise<void>;
+
+/** Replaces a GitHub bot review's `pending` commit status; never throws. */
+export type GitHubReviewStatusHandler = (params: {
+  sessionId: string;
+  messageId: string;
+  context: GitHubReviewCallbackContext;
+  success: boolean;
+  error?: string;
+}) => Promise<string>;
 
 /**
  * Dependencies injected into CallbackNotificationService.
@@ -60,6 +68,7 @@ export interface CallbackServiceDeps {
   log: Logger;
   getSessionId: () => string;
   completeAutomationRun?: AutomationRunCompletionHandler;
+  completeGitHubReviewStatus?: GitHubReviewStatusHandler;
   sleep?: (ms: number) => Promise<void>;
 }
 
@@ -131,6 +140,7 @@ export class CallbackNotificationService {
   private readonly getSessionId: () => string;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly completeAutomationRun: AutomationRunCompletionHandler | undefined;
+  private readonly completeGitHubReviewStatus: GitHubReviewStatusHandler | undefined;
   private _lastToolCallCallbackTs = 0;
   /**
    * When Slack's activity indicator was last (re)asserted for this session, by
@@ -150,6 +160,7 @@ export class CallbackNotificationService {
     this.log = deps.log;
     this.getSessionId = deps.getSessionId;
     this.completeAutomationRun = deps.completeAutomationRun;
+    this.completeGitHubReviewStatus = deps.completeGitHubReviewStatus;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   }
 
@@ -238,23 +249,17 @@ export class CallbackNotificationService {
    * Where a non-automation callback goes and which key signs it — one
    * decision, so destination and signing key cannot diverge (the CP signs
    * with the DESTINATION bot's secret). Automation callbacks
-   * are routed to the automation scheduler before this is consulted. Sources
-   * other than linear and github default to the slack bot for backward
-   * compatibility (web sources, etc.).
+   * are routed to the automation scheduler before this is consulted. Non-linear
+   * sources default to the slack bot for backward compatibility (web
+   * sources, etc.).
    */
   private resolveCallbackRoute(source: string | null): {
     binding: FetchClient | undefined;
     secret: string | undefined;
   } {
-    const destination: CallbackDestination =
-      source === "linear" ? "linear-bot" : source === "github" ? "github-bot" : "slack-bot";
-    const bindings: Record<CallbackDestination, FetchClient | undefined> = {
-      "slack-bot": this.env.SLACK_BOT,
-      "linear-bot": this.env.LINEAR_BOT,
-      "github-bot": this.env.GITHUB_BOT,
-    };
+    const destination: CallbackDestination = source === "linear" ? "linear-bot" : "slack-bot";
     return {
-      binding: bindings[destination],
+      binding: destination === "linear-bot" ? this.env.LINEAR_BOT : this.env.SLACK_BOT,
       secret: callbackSigningSecret(this.env, destination),
     };
   }
@@ -326,8 +331,9 @@ export class CallbackNotificationService {
 
       const rawContext: unknown = JSON.parse(message.callback_context);
       source =
-        isRecord(rawContext) && rawContext.source === "automation"
-          ? "automation"
+        isRecord(rawContext) &&
+        (rawContext.source === "automation" || rawContext.source === "github_review")
+          ? rawContext.source
           : (message.source ?? null);
 
       const refresh = this.slackActivityRefreshes.get(messageId);
@@ -335,6 +341,31 @@ export class CallbackNotificationService {
         // The message is terminal before this notification is submitted. Wait
         // for the pending refresh attempt, bounded by its overall deadline.
         await Promise.allSettled([refresh]);
+      }
+
+      // A GitHub bot review's callback is its commit status, written here with the App token.
+      if (source === "github_review") {
+        const reviewContext = githubReviewCallbackContextSchema.safeParse(rawContext);
+        if (!reviewContext.success) {
+          result.rejectReason = "invalid_callback_context";
+          return;
+        }
+        if (!this.completeGitHubReviewStatus) {
+          result.rejectReason = "no_github_review_status_handler";
+          return;
+        }
+        const outcome = await this.completeGitHubReviewStatus({
+          sessionId: callbackSessionId,
+          messageId,
+          context: reviewContext.data,
+          success,
+          ...(error != null ? { error } : {}),
+        });
+        result =
+          outcome === "written"
+            ? { delivered: true, attempts: 1 }
+            : { delivered: false, attempts: 1, rejectReason: outcome };
+        return;
       }
 
       // Route automation callbacks to the scheduler's completion function.
@@ -375,9 +406,7 @@ export class CallbackNotificationService {
       const parsedCallback =
         source === "linear"
           ? linearCompletionCallbackPayloadSchema.safeParse(callbackData)
-          : source === "github"
-            ? githubReviewCompletionCallbackPayloadSchema.safeParse(callbackData)
-            : undefined;
+          : undefined;
       if (parsedCallback && !parsedCallback.success) {
         result.rejectReason = "invalid_payload";
         return;
@@ -386,11 +415,9 @@ export class CallbackNotificationService {
       let rejectReason: string | undefined;
       const delivery = await retryDelivery<Response | null, Response>(
         async (signal) => {
-          // The Slack post gate reads a Slack channel binding; Linear and GitHub
-          // completions carry no channel and are authorized by their own bots.
           const denial =
             rejectReason ??
-            (source === "linear" || source === "github"
+            (source === "linear"
               ? null
               : await this.slackPostDenial(callbackSessionId, rawContext));
           // D1 reads cannot be canceled; an expired attempt must not reach the wire.
@@ -742,15 +769,15 @@ export class CallbackNotificationService {
     }
     const source = message.source ?? null;
 
-    // Automation runs and GitHub reviews have no tool-call progress consumer.
-    // Skip rather than spam best-effort bot callbacks.
+    // Automation runs and GitHub bot reviews have no tool-call progress
+    // consumer. Skip rather than spam best-effort bot callbacks.
     if (source === "automation" || source === "github") {
       this.log.debug("callback.tool_call", {
         message_id: messageId,
         source,
         tool,
         outcome: "skipped",
-        skip_reason: `${source}_no_consumer`,
+        skip_reason: source === "automation" ? "automation_no_consumer" : "github_no_consumer",
       });
       return;
     }

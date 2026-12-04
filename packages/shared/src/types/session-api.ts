@@ -138,59 +138,10 @@ export const automationCallbackContextSchema = z.object({
 
 export type AutomationCallbackContext = z.infer<typeof automationCallbackContextSchema>;
 
-/**
- * Attached by the github-bot to a review prompt so the review's end — however it ends — comes
- * back to the bot that wrote its "pending" commit status. It names the commit that status sits on.
- */
-/**
- * Error code on the 409 a GitHub-review session create returns when a newer review claimed the
- * PR first. Other 409s from session create (a harness refusal, for example) carry other codes.
- * Upstream's best-effort supersession returns the same code on a github-bot prompt to a displaced
- * review.
- */
-export const REVIEW_SUPERSEDED_CODE = "review_superseded";
-
-export const githubReviewCallbackContextSchema = z.strictObject({
-  source: z.literal("github"),
-  owner: nonEmptyStringSchema,
-  repo: nonEmptyStringSchema,
-  prNumber: z.number().int().positive(),
-  headSha: nonEmptyStringSchema,
-});
-
-export type GitHubReviewCallbackContext = z.infer<typeof githubReviewCallbackContextSchema>;
-
-export const githubReviewCompletionCallbackPayloadSchema = z.strictObject({
-  sessionId: nonEmptyStringSchema,
-  messageId: nonEmptyStringSchema,
-  success: z.boolean(),
-  error: z.string().optional(),
-  timestamp: z.number().refine(Number.isFinite),
-  context: githubReviewCallbackContextSchema,
-});
-
-export const githubReviewCompletionCallbackSchema =
-  githubReviewCompletionCallbackPayloadSchema.extend({
-    signature: nonEmptyStringSchema,
-  });
-
-export type GitHubReviewCompletionCallback = z.infer<typeof githubReviewCompletionCallbackSchema>;
-
-/**
- * The control plane's reaper asking the github-bot to run a review close-out it still owes: a
- * completion that was deferred behind a live lease, or an attempt that failed after its grant.
- */
-export const githubReviewCloseOutDriveSchema = z.strictObject({
-  sessionId: nonEmptyStringSchema,
-  timestamp: z.number().refine(Number.isFinite),
-  signature: nonEmptyStringSchema,
-});
-
 export const callbackContextSchema = z.union([
   slackCallbackContextSchema,
   linearCallbackContextSchema,
   automationCallbackContextSchema,
-  githubReviewCallbackContextSchema,
 ]);
 
 export type CallbackContext = z.infer<typeof callbackContextSchema>;
@@ -331,21 +282,6 @@ export const createSessionRequestSchema = createSessionRequestBaseSchema
 
 export type CreateSessionRequest = z.infer<typeof createSessionRequestSchema>;
 
-/**
- * Review-generation fence for github-bot-originated review sessions (design:
- * review-supersede). Accepted only from the github-bot service principal —
- * routes/session-create.ts rejects it from any other caller with 403.
- */
-export const createSessionGithubReviewSchema = z.object({
-  repoId: z.number().int().positive(),
-  prNumber: z.number().int().positive(),
-  generation: z.number().int().positive(),
-  headSha: z.string().min(1),
-  /** Where the review's commit status lives; lets a review that never started be closed out. */
-  owner: nonEmptyStringSchema.optional(),
-  repo: nonEmptyStringSchema.optional(),
-});
-
 export const createSessionInputSchema = createSessionRequestBaseSchema
   .extend({
     // Profile fields accompany the identity asserted by a verified principal;
@@ -358,14 +294,14 @@ export const createSessionInputSchema = createSessionRequestBaseSchema
     actorDisplayName: z.string().optional(),
     actorEmail: z.string().optional(),
     actorAvatarUrl: z.string().optional(),
-    // Set by the GitHub bot when the session exists to submit a pull request review (a review
-    // request or auto-review): the review's generation fence. Only such sessions may mint the
-    // reviewer App's token; the control plane rejects it from other callers.
-    githubReview: createSessionGithubReviewSchema.optional(),
     // Set by the Slack bot for a one-to-one conversation with the actor. Integration-started
     // sessions use the owner's personal memory only then; the control plane ignores it from
     // other callers.
     directMessage: z.boolean().optional(),
+    // Set by the GitHub bot when the session exists to submit a pull request review (a review
+    // request or auto-review). Only such sessions may mint the reviewer App's token; the control
+    // plane ignores it from other callers.
+    githubReview: z.boolean().optional(),
   })
   .refine(hasMatchingRepositoryIdentifiers, {
     message: "repoOwner and repoName must be provided together",
@@ -436,6 +372,45 @@ export const githubReviewSupersedeResponseSchema = z.object({
 });
 
 export type GitHubReviewSupersedeResponse = z.infer<typeof githubReviewSupersedeResponseSchema>;
+
+/** Error code of the 409 the control plane returns for a github-bot prompt to a displaced review. */
+export const REVIEW_SUPERSEDED_CODE = "review_superseded";
+
+/**
+ * Commit status context of a GitHub bot review. The bot writes it `pending` on the pull request's
+ * head when the review starts; the control plane replaces it when the review prompt ends. Fixed,
+ * so branch protection can require it.
+ */
+export const GITHUB_REVIEW_STATUS_CONTEXT = "open-inspect/review";
+
+/**
+ * The callback context the github-bot attaches to a review prompt whose `pending` commit status
+ * it wrote. The control plane accepts it only from the github-bot, for a review session's own
+ * repository, and replaces that status when the prompt ends.
+ */
+export const githubReviewCallbackContextSchema = z.strictObject({
+  source: z.literal("github_review"),
+  repositoryId: z.number().int().positive().max(Number.MAX_SAFE_INTEGER),
+  repoOwner: z.string().min(1),
+  repoName: z.string().min(1),
+  /** The head commit the pending status was written on. */
+  headSha: z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/),
+});
+
+export type GitHubReviewCallbackContext = z.infer<typeof githubReviewCallbackContextSchema>;
+
+/** The session page a review's commit status links to. */
+export function githubReviewStatusTargetUrl(webAppUrl: string, sessionId: string): string {
+  return `${webAppUrl.replace(/\/+$/, "")}/session/${encodeURIComponent(sessionId)}`;
+}
+
+/**
+ * Whether a review commit status was written for `sessionId`: its target is that session's page.
+ * Statuses have no compare-and-swap, so a writer uses this to leave a newer review's status alone.
+ */
+export function isGitHubReviewStatusOf(targetUrl: string | null, sessionId: string): boolean {
+  return targetUrl?.endsWith(`/session/${encodeURIComponent(sessionId)}`) ?? false;
+}
 
 /** @deprecated Import SessionListResponse from ./sessions. */
 export type ListSessionsResponse = SessionListResponse;

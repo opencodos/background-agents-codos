@@ -19,9 +19,8 @@
  * the reviewer App.
  *
  * The token covers only the repository the sandbox names as the one under
- * review (or, when it names none, the repository its review fence records), and
- * only when that repository is the fenced one and a member of the session within
- * the owner team's current grants. Nothing persisted records which member is under
+ * review, and only when that repository is a member of the session within the
+ * owner team's current grants. Nothing persisted records which member is under
  * review (an environment launch orders members by the environment), and
  * requesting the session's other repositories would fail wherever the
  * reviewer App is not installed on them.
@@ -41,7 +40,6 @@ import { activePromptAuthorSchema } from "../session/active-prompt-author";
 import { SessionInternalPaths } from "../session/contracts";
 import type { SessionRuntimeClient } from "../session/runtime-client";
 import { resolveRepositoryCredentialScope } from "../source-control/repository-scope";
-import { readHeldReviewFence, type HeldReviewFence } from "./github-reviews";
 import type { Env } from "../types";
 import {
   error,
@@ -89,48 +87,6 @@ async function activePromptOrigin(
   };
 }
 
-/**
- * Whether the session member is the repository the review's fence names: by GitHub repository id,
- * or, for a member recorded without one, by the owner and name the fence recorded.
- */
-function isFencedRepository(
-  member: { repoOwner: string; repoName: string; repoId: number | null },
-  fence: HeldReviewFence
-): boolean {
-  if (member.repoId !== null) return member.repoId === fence.repoId;
-  return (
-    fence.repoOwner !== null &&
-    fence.repoName !== null &&
-    member.repoOwner.toLowerCase() === fence.repoOwner.toLowerCase() &&
-    member.repoName.toLowerCase() === fence.repoName.toLowerCase()
-  );
-}
-
-function leaseLost(): Response {
-  return error(
-    "Reviewer token is only issued while the review holds its submission lease at the latest generation",
-    403
-  );
-}
-
-/** Whether the session still holds its review's lease, for the repository it held it for. */
-async function stillHoldsFence(
-  ctx: ReviewerTokenContext,
-  sessionId: string,
-  heldFence: HeldReviewFence,
-  stage: "before_mint" | "after_mint"
-): Promise<boolean> {
-  const current = await readHeldReviewFence(ctx.db, sessionId);
-  if (current?.repoId === heldFence.repoId) return true;
-  logger.warn(`review_token.lease_lost_${stage}`, {
-    event: `review_token.lease_lost_${stage}`,
-    session_id: sessionId,
-    request_id: ctx.request_id,
-    trace_id: ctx.trace_id,
-  });
-  return false;
-}
-
 async function handleReviewerToken(
   request: Request,
   env: Env,
@@ -144,14 +100,8 @@ async function handleReviewerToken(
 
   const sessions = new SessionIndexStore(ctx.db);
   const session = await sessions.get(params.id);
-  // Fork-only (#1370 supersession): the review fence row, readable only while this session is its
-  // PR's latest generation and holds the PR's submission lease. A held fence also proves a GitHub
-  // bot review session, so a session created before sessions.github_review was written still
-  // qualifies.
-  const heldFence = await readHeldReviewFence(ctx.db, params.id);
   const githubReview =
-    session?.spawnSource === "github-bot" &&
-    (heldFence !== null || (await sessions.isGitHubReview(params.id)));
+    session?.spawnSource === "github-bot" && (await sessions.isGitHubReview(params.id));
   if (!session || !githubReview) {
     logger.warn("review_token.session_not_eligible", {
       event: "review_token.session_not_eligible",
@@ -176,24 +126,10 @@ async function handleReviewerToken(
     return error("Reviewer token is only issued during the GitHub bot's review prompt", 403);
   }
 
-  // Fork-only (#1370 supersession): the lease is what makes a review's GitHub writes its own, so a
-  // superseded generation, a closed-out turn, or a session that has not taken the lease gets no
-  // token, even while the bot's prompt is still processing.
-  if (!heldFence) {
-    logger.warn("review_token.lease_not_held", {
-      event: "review_token.lease_not_held",
-      session_id: params.id,
-      request_id: ctx.request_id,
-      trace_id: ctx.trace_id,
-    });
-    return leaseLost();
-  }
-
-  // A sandbox started before `repository` existed (an older bot's submission script) omits it;
-  // the fence already names the review's repository, so that request asks for the fenced one.
-  const repositoryParam = new URL(request.url).searchParams.get("repository");
-  const requested = repositoryParam === null ? null : parseRepositoryFullName(repositoryParam);
-  if (repositoryParam !== null && !requested) {
+  const requested = parseRepositoryFullName(
+    new URL(request.url).searchParams.get("repository") ?? ""
+  );
+  if (!requested) {
     return error("repository must name the reviewed repository as owner/name", 400);
   }
 
@@ -203,24 +139,16 @@ async function handleReviewerToken(
     : session.repoOwner && session.repoName
       ? [{ repoOwner: session.repoOwner, repoName: session.repoName, repoId: null }]
       : [];
-  const member = requested
-    ? repositories.find(
-        (repository) =>
-          repository.repoOwner.toLowerCase() === requested.repoOwner.toLowerCase() &&
-          repository.repoName.toLowerCase() === requested.repoName.toLowerCase()
-      )
-    : repositories.find((repository) => isFencedRepository(repository, heldFence));
-  // Fork-only (#1370 supersession): the review's own repository is the one its fence names, not
-  // whichever session member the sandbox names.
-  const reviewed =
-    member && isFencedRepository(member, heldFence)
-      ? { ...member, repoId: heldFence.repoId }
-      : undefined;
+  const reviewed = repositories.find(
+    (repository) =>
+      repository.repoOwner.toLowerCase() === requested.repoOwner.toLowerCase() &&
+      repository.repoName.toLowerCase() === requested.repoName.toLowerCase()
+  );
   if (!reviewed) {
     logger.warn("review_token.repository_not_in_session", {
       event: "review_token.repository_not_in_session",
       session_id: params.id,
-      repository: requested ? `${requested.repoOwner}/${requested.repoName}`.toLowerCase() : null,
+      repository: `${requested.repoOwner}/${requested.repoName}`.toLowerCase(),
       request_id: ctx.request_id,
       trace_id: ctx.trace_id,
     });
@@ -234,24 +162,11 @@ async function handleReviewerToken(
       session.ownerTeamId,
       () => readCachedInstallationRepositories(env)
     );
-    // Fork-only (#1370 supersession): the lease can expire and pass to a newer generation while
-    // the prompt and scope lookups above run, and again while the token exchange below awaits the
-    // cache or GitHub. The fence is therefore read before minting (so a lost lease costs no
-    // exchange) and again after it, immediately before returning: a token is returned only if the
-    // lease is still held, for the same repository, once the token is in hand. The token itself
-    // outlives the lease (GitHub installation tokens last up to an hour); the lease bounds who may
-    // fetch one, not how long a fetched token stays valid.
-    if (!(await stillHoldsFence(ctx, params.id, heldFence, "before_mint"))) {
-      return leaseLost();
-    }
     const token = await getCachedInstallationToken(
       reviewerAppConfig,
       { cacheStore: env.REPOS_CACHE, userAgent: resolveAppName(env) },
       { scope, permissions: REVIEWER_TOKEN_PERMISSIONS }
     );
-    if (!(await stillHoldsFence(ctx, params.id, heldFence, "after_mint"))) {
-      return leaseLost();
-    }
     return json({ token });
   } catch (cause) {
     logger.error("review_token.mint_failed", {

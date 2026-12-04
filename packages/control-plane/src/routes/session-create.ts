@@ -7,10 +7,9 @@ import {
   getValidHarnessOrDefault,
 } from "@open-inspect/shared/harnesses";
 import { HarnessAdmissionError, resolveHarnessSelection } from "../harness-admission";
-import {
-  REVIEW_SUPERSEDED_CODE,
-  type CreateSessionInput,
-  type CreateSessionResponse,
+import type {
+  CreateSessionInput,
+  CreateSessionResponse,
 } from "@open-inspect/shared/types/session-api";
 import type { SpawnSource } from "@open-inspect/shared/types/sessions";
 import { generateId } from "../auth/crypto";
@@ -26,11 +25,7 @@ import { UserStore } from "../db/user-store";
 import { TeamMembershipStore } from "../db/team-memberships";
 import { createLogger } from "../logger";
 import { parseCreateSessionInput } from "../session/create-session-input";
-import {
-  initializeSession,
-  ReviewGenerationSupersededError,
-  type SessionInitInput,
-} from "../session/initialize";
+import { initializeSession, type SessionInitInput } from "../session/initialize";
 import { resolveGitHubEnrichmentForRequest } from "../session/identity";
 import { resolveSessionScopedSettings } from "../session/integration-settings-resolution";
 import { resolveManagedSkills, SkillResolutionError } from "../session/skill-resolution";
@@ -122,17 +117,6 @@ export async function handleCreateSession(
   const parsed = await parseCreateSessionInput(request);
   if (!parsed.ok) return error(parsed.message, 400);
   const body = parsed.input;
-
-  // githubReview fences a review session against a claimed generation
-  // (design: review-supersede) — only the github-bot service may assert it;
-  // any other caller could otherwise forge supersession state for a PR it
-  // doesn't own.
-  if (
-    body.githubReview &&
-    !(ctx.principal?.kind === "service" && ctx.principal.service === "github-bot")
-  ) {
-    return error("githubReview is only accepted from the github-bot service", 403);
-  }
 
   // Identity comes from the verified principal; caller-asserted identity/SCM
   // body fields are rejected. SCM credentials flow only through
@@ -386,19 +370,15 @@ export async function handleCreateSession(
     vncEnabled,
     sandboxSettings,
     spawnSource,
+    // Only the GitHub bot's own service principal can mark a review session.
+    githubReview: spawnSource === "github-bot" && body.githubReview === true,
     managedSkills: resolvedPin(managedSkillsManifest),
     providerAuth,
-    githubReview: body.githubReview,
   };
 
   try {
     await initializeSession(env, input, ctx);
   } catch (e) {
-    if (e instanceof ReviewGenerationSupersededError) {
-      // The code lets the bot tell this apart from other 409s, such as a harness refusal.
-      return json({ error: e.message, code: REVIEW_SUPERSEDED_CODE }, 409);
-    }
-
     if (e instanceof HarnessAdmissionError) return error(e.message, e.status);
     logger.error("Failed to initialize session", {
       error: e instanceof Error ? e.message : String(e),

@@ -11,24 +11,26 @@ import {
   checkSenderPermission,
 } from "./github-auth";
 import { resolveSessionTarget } from "./session-target";
-import { createSession, sendPrompt } from "./session-client";
+import { supersedeInFlightReview } from "./review-supersession";
+import { failReviewStart, startReviewStatus } from "./review-status";
+import { createSession, PromptDeliveryError, sendPrompt } from "./session-client";
 import { getGitHubConfig, type ResolvedGitHubConfig } from "./utils/integration-config";
 import { resolveModelSelection } from "./model-selection";
-import {
-  abandonReview,
-  admitReview,
-  beginReview,
-  sendReviewPrompt,
-  standDownIfApproved,
-  type AdmittedReview,
-  type ReviewContext,
-  type ReviewRequest,
-} from "./review-start";
 import type { ParseInlinePromptFlagsResult } from "@open-inspect/shared/inline-prompt-flags";
+import { REVIEW_SUPERSEDED_CODE } from "@open-inspect/shared/types/session-api";
 
 export type HandlerResult =
   | { outcome: "processed"; session_id: string; message_id: string; handler_action: string }
   | { outcome: "skipped"; skip_reason: string };
+
+/**
+ * Prompt refusals that mean a newer review of the same pull request displaced this one: the
+ * control plane's fence for a displaced review, or the session already cancelled.
+ */
+const SUPERSEDED_PROMPT_CODES: ReadonlySet<string> = new Set([
+  REVIEW_SUPERSEDED_CODE,
+  "SESSION_NOT_PROMPTABLE",
+]);
 
 const githubRouteResponseSchema = z.discriminatedUnion("via", [
   z.object({ via: z.literal("workspace"), teamId: z.null() }),
@@ -106,14 +108,8 @@ async function resolveCallerGating(
   traceId: string,
   repoFullName: string
 ): Promise<CallerGatingResult> {
-  // An event whose sender is our own app identity — a PR this app opened, a push it made to its
-  // own branch — is the app acting, not a third party asking it to act. Neither caller gate can
-  // express that: a human allowlist never names the bot, and the collaborator-permission lookup
-  // 404s for a `[bot]` login, so both fail closed on every self-originated event.
-  const isOwnAppIdentity = senderLogin.toLowerCase() === env.GITHUB_BOT_USERNAME.toLowerCase();
-
   // The allowlist gates first; routed-team membership is rechecked on session creation.
-  if (!isOwnAppIdentity && config.allowedTriggerUsers !== null) {
+  if (config.allowedTriggerUsers !== null) {
     if (!config.allowedTriggerUsers.some((u) => u.toLowerCase() === senderLogin.toLowerCase())) {
       log.info("handler.sender_not_allowed", { trace_id: traceId, sender: senderLogin });
       return { allowed: false, reason: "sender_not_allowed" };
@@ -128,7 +124,7 @@ async function resolveCallerGating(
     userAgent,
   });
 
-  if (!isOwnAppIdentity && config.allowedTriggerUsers === null) {
+  if (config.allowedTriggerUsers === null) {
     const { hasPermission, error } = await checkSenderPermission(
       ghToken,
       owner,
@@ -166,9 +162,9 @@ export async function startSession(
     reactionPath: string;
     /** `!model` / `!reasoning` flags parsed from the triggering comment, if any. */
     inlineFlags?: ParseInlinePromptFlagsResult;
-    /** A PR review, fenced against the PR's other reviews and published as its head's status. */
-    review?: ReviewRequest;
-    buildPrompt: (config: ResolvedGitHubConfig, review?: AdmittedReview) => string;
+    /** A review's pull request head: the commit its `open-inspect/review` status is written on. */
+    headSha?: string;
+    buildPrompt: (config: ResolvedGitHubConfig) => string;
   }
 ): Promise<HandlerResult> {
   const { repository: repo, sender, pullNumber, action } = params;
@@ -201,21 +197,6 @@ export async function startSession(
   const repositoryPath = encodeRepositoryPathSegments({ repoOwner: owner, repoName });
   const userAgent = resolveAppName(env);
   const meta = { trace_id: traceId, repo: repoFullName, pull_number: pullNumber };
-  const review: ReviewContext | undefined = params.review && {
-    ...params.review,
-    env,
-    log,
-    traceId,
-    token: ghToken,
-    userAgent,
-    meta,
-    repoId: repo.id,
-    owner,
-    repo: repoName,
-    prNumber: pullNumber,
-  };
-  const stoodDown = review && (await standDownIfApproved(review));
-  if (stoodDown) return stoodDown;
 
   const modelSelection = await resolveModelSelection(
     env,
@@ -268,8 +249,6 @@ export async function startSession(
         ghToken,
         traceId,
       });
-      const admitted = review && (await admitReview(review));
-      if (admitted && "outcome" in admitted) return admitted;
       const creation = await createSession(env, traceId, {
         target,
         teamId,
@@ -280,17 +259,9 @@ export async function startSession(
         scmLogin: sender.login,
         scmUserId: String(sender.id),
         scmAvatarUrl: sender.avatar_url,
-        // Comment and review-thread sessions answer a mention; only an admitted review (a review
-        // request or auto-review) is fenced, submits a review, and may mint the reviewer token.
-        githubReview: admitted?.githubReview,
-      }).catch(async (error: unknown) => {
-        if (admitted) await abandonReview(admitted);
-        throw error;
+        // Comment and review-thread sessions answer a mention; only these submit a review.
+        githubReview: action === "review" || action === "auto_review",
       });
-      if (!creation.ok && admitted) {
-        const superseded = await abandonReview(admitted, creation);
-        if (superseded) return superseded;
-      }
       if (!creation.ok) {
         const { status, code, body } = creation;
         if (
@@ -325,7 +296,6 @@ export async function startSession(
         throw new Error(`Session creation failed: ${status} ${body}`);
       }
       const { sessionId } = creation;
-      if (admitted) await beginReview(admitted, sessionId);
       log.info("session.created", {
         ...meta,
         session_id: sessionId,
@@ -335,11 +305,77 @@ export async function startSession(
         inline_model_override: modelSelection.overridden,
       });
 
-      const prompt = params.buildPrompt(config, admitted);
-      const message = { content: prompt, authorId: `github:${sender.id}` };
-      const messageId = admitted
-        ? await sendReviewPrompt(admitted, sessionId, message)
-        : await sendPrompt(env, traceId, sessionId, message);
+      const isReview = action === "review" || action === "auto_review";
+      // Written before supersession cancels the previous review, so that review's completion
+      // finds this one's status on a shared head and leaves it alone.
+      const statusTarget =
+        isReview && params.headSha
+          ? {
+              ghToken,
+              userAgent,
+              repositoryId: repo.id,
+              repoOwner: owner,
+              repoName,
+              repositoryPath,
+              headSha: params.headSha,
+              sessionId,
+            }
+          : undefined;
+      const callbackContext = statusTarget
+        ? await startReviewStatus(env, log, statusTarget, meta)
+        : undefined;
+      if (isReview) {
+        // Best effort: a review must still run when the previous one cannot be
+        // cancelled, or when supersession itself is unavailable.
+        try {
+          const supersession = await supersedeInFlightReview(env, traceId, {
+            sessionId,
+            repositoryId: repo.id,
+            pullNumber,
+          });
+          log.info("review.superseded_previous", {
+            ...meta,
+            session_id: sessionId,
+            cancelled_session_ids: supersession.cancelledSessionIds,
+            cancel_pending_session_ids: supersession.cancelPendingSessionIds,
+          });
+        } catch (err) {
+          log.warn("review.supersession_failed", {
+            ...meta,
+            session_id: sessionId,
+            error: err instanceof Error ? err : new Error(String(err)),
+          });
+        }
+      }
+
+      const prompt = params.buildPrompt(config);
+      let messageId: string;
+      try {
+        messageId = await sendPrompt(env, traceId, sessionId, {
+          content: prompt,
+          authorId: `github:${sender.id}`,
+          callbackContext,
+        });
+      } catch (err) {
+        // A prompt that never arrived has no completion to replace its pending status, so close
+        // it out here. failReviewStart leaves a newer review's status on a shared head alone, and
+        // a status this prompt's own completion already replaced. When the error hid a prompt the
+        // control plane did accept, its completion replaces this failure in turn.
+        if (statusTarget && callbackContext) {
+          await failReviewStart(env, log, statusTarget, meta);
+        }
+        if (
+          isReview &&
+          err instanceof PromptDeliveryError &&
+          err.status === 409 &&
+          err.code !== undefined &&
+          SUPERSEDED_PROMPT_CODES.has(err.code)
+        ) {
+          log.info("review.superseded", { ...meta, session_id: sessionId, code: err.code });
+          return { outcome: "skipped", skip_reason: "review_superseded" };
+        }
+        throw err;
+      }
       log.info("prompt.sent", {
         ...meta,
         session_id: sessionId,

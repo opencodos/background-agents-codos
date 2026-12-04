@@ -4,10 +4,8 @@ import {
   generateInstallationToken,
   postReaction,
   postIssueComment,
-  postCommitStatus,
   checkSenderPermission,
-  getPullRequestApproval,
-  getReviewStatusState,
+  readLatestCommitStatus,
   GITHUB_API_REQUEST_TIMEOUT_MS,
 } from "../src/github-auth";
 
@@ -161,179 +159,6 @@ describe("postReaction", () => {
 
     await expect(resultPromise).resolves.toBe(false);
     expect(timeoutSpy).toHaveBeenCalledWith(GITHUB_API_REQUEST_TIMEOUT_MS);
-  });
-});
-
-describe("postCommitStatus", () => {
-  const originalFetch = globalThis.fetch;
-
-  beforeEach(() => {
-    globalThis.fetch = vi.fn();
-  });
-
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-  });
-
-  it("posts the status to the exact commit SHA", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(new Response("", { status: 201 }));
-
-    const result = await postCommitStatus(
-      "test-token",
-      "acme",
-      "widgets",
-      "abc123",
-      {
-        state: "pending",
-        context: "open-inspect",
-        description: "Review in progress",
-      },
-      "Acme Bot"
-    );
-
-    expect(result).toEqual({ ok: true });
-    expect(globalThis.fetch).toHaveBeenCalledWith(
-      "https://api.github.com/repos/acme/widgets/statuses/abc123",
-      {
-        method: "POST",
-        headers: {
-          Authorization: "Bearer test-token",
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": "Acme Bot",
-        },
-        body: JSON.stringify({
-          state: "pending",
-          context: "open-inspect",
-          description: "Review in progress",
-        }),
-        signal: expect.any(AbortSignal),
-      }
-    );
-  });
-
-  it("includes a review target URL when completing the status", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(new Response("", { status: 201 }));
-    const targetUrl = "https://github.com/acme/widgets/pull/42#pullrequestreview-100";
-
-    await postCommitStatus("test-token", "acme", "widgets", "abc123", {
-      state: "success",
-      context: "open-inspect",
-      description: "Review completed",
-      targetUrl,
-    });
-
-    const [, request] = vi.mocked(globalThis.fetch).mock.calls[0];
-    expect(JSON.parse(request?.body as string)).toEqual({
-      state: "success",
-      context: "open-inspect",
-      description: "Review completed",
-      target_url: targetUrl,
-    });
-  });
-
-  it("returns GitHub's status code when the status is rejected", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response(JSON.stringify({ message: "Resource not accessible by integration" }), {
-        status: 403,
-      })
-    );
-
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
-      state: "pending",
-      context: "open-inspect",
-      description: "Review in progress",
-    });
-
-    expect(result).toEqual({
-      ok: false,
-      status: 403,
-      permanent: true,
-      error: "GitHub API returned 403",
-    });
-  });
-
-  it("does not treat a rate-limited 403 as permanent", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response(JSON.stringify({ message: "API rate limit exceeded" }), {
-        status: 403,
-        headers: { "x-ratelimit-remaining": "0" },
-      })
-    );
-
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
-      state: "pending",
-      context: "open-inspect",
-      description: "Review in progress",
-    });
-
-    expect(result).toMatchObject({ ok: false, status: 403, permanent: false });
-  });
-
-  it("does not treat a secondary rate limit as permanent", async () => {
-    // A secondary limit can leave x-ratelimit-remaining above zero and set no retry-after; only
-    // its body says what it is.
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          message: "You have exceeded a secondary rate limit. Please wait a few minutes.",
-        }),
-        { status: 403, headers: { "x-ratelimit-remaining": "4999" } }
-      )
-    );
-
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
-      state: "pending",
-      context: "open-inspect",
-      description: "Review in progress",
-    });
-
-    expect(result).toMatchObject({ ok: false, status: 403, permanent: false });
-  });
-
-  it("does not treat a 403 whose body cannot be read as permanent", async () => {
-    const response = new Response(null, {
-      status: 403,
-      headers: { "x-ratelimit-remaining": "4999" },
-    });
-    vi.spyOn(response, "text").mockRejectedValue(new Error("stream reset"));
-    vi.mocked(globalThis.fetch).mockResolvedValue(response);
-
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
-      state: "pending",
-      context: "open-inspect",
-      description: "Review in progress",
-    });
-
-    expect(result).toMatchObject({ ok: false, status: 403, permanent: false });
-  });
-
-  it("does not treat a server error as permanent", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(new Response("", { status: 502 }));
-
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
-      state: "pending",
-      context: "open-inspect",
-      description: "Review in progress",
-    });
-
-    expect(result).toMatchObject({ ok: false, status: 502, permanent: false });
-  });
-
-  it("returns the network error when the request fails", async () => {
-    vi.mocked(globalThis.fetch).mockRejectedValue(new Error("connection reset"));
-
-    const result = await postCommitStatus("test-token", "acme", "widgets", "abc123", {
-      state: "pending",
-      context: "open-inspect",
-      description: "Review in progress",
-    });
-
-    expect(result).toEqual({
-      ok: false,
-      permanent: false,
-      error: "connection reset",
-    });
   });
 });
 
@@ -576,8 +401,11 @@ describe("checkSenderPermission", () => {
   });
 });
 
-describe("getPullRequestApproval", () => {
+describe("readLatestCommitStatus", () => {
   const originalFetch = globalThis.fetch;
+  const params = { repositoryPath: "acme/widgets", sha: "abc", context: "open-inspect/review" };
+  const page = (n: number) =>
+    `https://api.github.com/repos/acme/widgets/commits/abc/statuses?per_page=100&page=${n}`;
 
   beforeEach(() => {
     globalThis.fetch = vi.fn();
@@ -588,272 +416,37 @@ describe("getPullRequestApproval", () => {
     vi.restoreAllMocks();
   });
 
-  function reviewsResponse(reviews: { login: string | null; state: string }[]): Response {
-    return new Response(
-      JSON.stringify(
-        reviews.map((r) => ({ user: r.login ? { login: r.login } : null, state: r.state }))
-      ),
-      { status: 200 }
-    );
-  }
-
-  it("reports an approval from a reviewer who has not changed their verdict", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      reviewsResponse([{ login: "alice", state: "APPROVED" }])
-    );
-    await expect(getPullRequestApproval("tok", "acme", "widgets", 42)).resolves.toEqual({
-      ok: true,
-      approved: true,
-    });
-  });
-
-  it("reports no approval for a PR nobody has reviewed", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(reviewsResponse([]));
-    await expect(getPullRequestApproval("tok", "acme", "widgets", 42)).resolves.toEqual({
-      ok: true,
-      approved: false,
-    });
-  });
-
-  it("lets a reviewer's later CHANGES_REQUESTED override their own earlier approval", async () => {
-    // GitHub keeps every review ever submitted, so an APPROVED row existing is not the same as
-    // the PR being approved.
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      reviewsResponse([
-        { login: "alice", state: "APPROVED" },
-        { login: "alice", state: "CHANGES_REQUESTED" },
-      ])
-    );
-    await expect(getPullRequestApproval("tok", "acme", "widgets", 42)).resolves.toEqual({
-      ok: true,
-      approved: false,
-    });
-  });
-
-  it("does not let a COMMENTED review clear an earlier approval", async () => {
-    // GitHub itself treats a comment as leaving the approval standing.
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      reviewsResponse([
-        { login: "alice", state: "APPROVED" },
-        { login: "alice", state: "COMMENTED" },
-      ])
-    );
-    await expect(getPullRequestApproval("tok", "acme", "widgets", 42)).resolves.toEqual({
-      ok: true,
-      approved: true,
-    });
-  });
-
-  it("treats a dismissed approval as withdrawn", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      reviewsResponse([{ login: "alice", state: "DISMISSED" }])
-    );
-    await expect(getPullRequestApproval("tok", "acme", "widgets", 42)).resolves.toEqual({
-      ok: true,
-      approved: false,
-    });
-  });
-
-  it("still reports an approval when another reviewer requested changes", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      reviewsResponse([
-        { login: "alice", state: "APPROVED" },
-        { login: "bob", state: "CHANGES_REQUESTED" },
-      ])
-    );
-    await expect(getPullRequestApproval("tok", "acme", "widgets", 42)).resolves.toEqual({
-      ok: true,
-      approved: true,
-    });
-  });
-
-  it("ignores a review whose author no longer exists", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      reviewsResponse([{ login: null, state: "APPROVED" }])
-    );
-    await expect(getPullRequestApproval("tok", "acme", "widgets", 42)).resolves.toEqual({
-      ok: true,
-      approved: false,
-    });
-  });
-
-  it("walks past the first page so a late verdict is not missed", async () => {
-    const firstPage = Array.from({ length: 100 }, (_, i) => ({
-      login: `user${i}`,
-      state: "COMMENTED",
+  it("reads past a full page of other contexts' statuses", async () => {
+    const others = Array.from({ length: 100 }, (_, i) => ({
+      context: `ci/${i}`,
+      state: "success",
+      target_url: null,
     }));
-    vi.mocked(globalThis.fetch)
-      .mockResolvedValueOnce(reviewsResponse(firstPage))
-      .mockResolvedValueOnce(reviewsResponse([{ login: "alice", state: "APPROVED" }]));
+    vi.mocked(globalThis.fetch).mockImplementation(async (input) =>
+      String(input) === page(1)
+        ? Response.json(others)
+        : Response.json([
+            { context: "open-inspect/review", state: "pending", target_url: "https://x/session/s" },
+          ])
+    );
 
-    await expect(getPullRequestApproval("tok", "acme", "widgets", 42)).resolves.toEqual({
-      ok: true,
-      approved: true,
+    await expect(readLatestCommitStatus("token", params)).resolves.toEqual({
+      state: "pending",
+      targetUrl: "https://x/session/s",
     });
-    expect(globalThis.fetch).toHaveBeenCalledTimes(2);
-    expect(vi.mocked(globalThis.fetch).mock.calls[1]?.[0]).toContain("page=2");
+    expect(globalThis.fetch).toHaveBeenCalledWith(page(2), expect.anything());
   });
 
-  it("stops after a short page rather than paging forever", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      reviewsResponse([{ login: "alice", state: "APPROVED" }])
-    );
-    await getPullRequestApproval("tok", "acme", "widgets", 42);
+  it("returns null once a short page ends the listing", async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValue(Response.json([]));
+
+    await expect(readLatestCommitStatus("token", params)).resolves.toBeNull();
     expect(globalThis.fetch).toHaveBeenCalledTimes(1);
   });
 
-  it("reports failure rather than a verdict when the API errors", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(new Response("Bad Gateway", { status: 502 }));
-    await expect(getPullRequestApproval("tok", "acme", "widgets", 42)).resolves.toEqual({
-      ok: false,
-      error: "GitHub API returned 502",
-    });
-  });
+  it("returns undefined when a page cannot be read", async () => {
+    vi.mocked(globalThis.fetch).mockResolvedValue(new Response(null, { status: 502 }));
 
-  it("reports failure on a malformed response", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response(JSON.stringify({ reviews: [] }), { status: 200 })
-    );
-    await expect(getPullRequestApproval("tok", "acme", "widgets", 42)).resolves.toEqual({
-      ok: false,
-      error: "invalid response",
-    });
-  });
-
-  it("reports failure on a network error", async () => {
-    vi.mocked(globalThis.fetch).mockRejectedValue(new Error("network error"));
-    await expect(getPullRequestApproval("tok", "acme", "widgets", 42)).resolves.toEqual({
-      ok: false,
-      error: "network error",
-    });
-  });
-
-  it("reports failure when a stalled lookup reaches its deadline", async () => {
-    const timeout = new AbortController();
-    const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeout.signal);
-    stalledFetch();
-
-    const resultPromise = getPullRequestApproval("tok", "acme", "widgets", 42);
-    timeout.abort(new DOMException("deadline exceeded", "TimeoutError"));
-
-    await expect(resultPromise).resolves.toMatchObject({ ok: false });
-    expect(timeoutSpy).toHaveBeenCalledWith(GITHUB_API_REQUEST_TIMEOUT_MS);
-  });
-});
-
-describe("getReviewStatusState", () => {
-  const originalFetch = globalThis.fetch;
-
-  beforeEach(() => {
-    globalThis.fetch = vi.fn();
-  });
-
-  afterEach(() => {
-    globalThis.fetch = originalFetch;
-  });
-
-  it("reads the review context's latest state from the combined status endpoint", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response(
-        JSON.stringify({
-          state: "pending",
-          statuses: [
-            { context: "ci/build", state: "success" },
-            { context: "open-inspect", state: "pending" },
-          ],
-        }),
-        { status: 200 }
-      )
-    );
-
-    const result = await getReviewStatusState(
-      "test-token",
-      "acme",
-      "widgets",
-      "abc123",
-      "Acme Bot"
-    );
-
-    expect(result).toEqual({ ok: true, state: "pending" });
-    expect(vi.mocked(globalThis.fetch).mock.calls[0][0]).toBe(
-      "https://api.github.com/repos/acme/widgets/commits/abc123/status?per_page=100"
-    );
-  });
-
-  it("reports null when the commit carries no review status", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response(JSON.stringify({ statuses: [{ context: "ci/build", state: "success" }] }), {
-        status: 200,
-      })
-    );
-
-    await expect(getReviewStatusState("test-token", "acme", "widgets", "abc123")).resolves.toEqual({
-      ok: true,
-      state: null,
-    });
-  });
-
-  it("reads the review context from a later page when the commit has many contexts", async () => {
-    // F5: the combined status serves at most 100 contexts per page.
-    const otherContexts = Array.from({ length: 100 }, (_, index) => ({
-      context: `ci/check-${index}`,
-      state: "success",
-    }));
-    vi.mocked(globalThis.fetch)
-      .mockResolvedValueOnce(Response.json({ total_count: 101, statuses: otherContexts }))
-      .mockResolvedValueOnce(
-        Response.json({
-          total_count: 101,
-          statuses: [{ context: "open-inspect", state: "success" }],
-        })
-      );
-
-    await expect(getReviewStatusState("test-token", "acme", "widgets", "abc123")).resolves.toEqual({
-      ok: true,
-      state: "success",
-    });
-    expect(vi.mocked(globalThis.fetch).mock.calls[1][0]).toBe(
-      "https://api.github.com/repos/acme/widgets/commits/abc123/status?per_page=100&page=2"
-    );
-  });
-
-  it("does not treat a secondary rate limit on the status read as permanent", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(
-      new Response(JSON.stringify({ message: "You have exceeded a secondary rate limit." }), {
-        status: 403,
-        headers: { "x-ratelimit-remaining": "4999" },
-      })
-    );
-
-    await expect(getReviewStatusState("test-token", "acme", "widgets", "abc123")).resolves.toEqual({
-      ok: false,
-      permanent: false,
-      error: "GitHub API returned 403",
-    });
-  });
-
-  it("does not treat a 403 on the status read whose body cannot be read as permanent", async () => {
-    const response = new Response(null, {
-      status: 403,
-      headers: { "x-ratelimit-remaining": "4999" },
-    });
-    vi.spyOn(response, "text").mockRejectedValue(new Error("stream reset"));
-    vi.mocked(globalThis.fetch).mockResolvedValue(response);
-
-    await expect(getReviewStatusState("test-token", "acme", "widgets", "abc123")).resolves.toEqual({
-      ok: false,
-      permanent: false,
-      error: "GitHub API returned 403",
-    });
-  });
-
-  it("reports a non-2xx response as unreadable", async () => {
-    vi.mocked(globalThis.fetch).mockResolvedValue(new Response("", { status: 404 }));
-
-    await expect(getReviewStatusState("test-token", "acme", "widgets", "abc123")).resolves.toEqual({
-      ok: false,
-      permanent: true,
-      error: "GitHub API returned 404",
-    });
+    await expect(readLatestCommitStatus("token", params)).resolves.toBeUndefined();
   });
 });
