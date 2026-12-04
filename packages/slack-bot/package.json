@@ -14,7 +14,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.133.0",
-    "@cloudflare/workers-types": "^5.20261124.1",
+    "@cloudflare/workers-types": "^5.20261127.1",
     "@open-inspect/shared": "file:../shared",
     "hono": "^4.13.21",
     "zod": "^4.6.7"
