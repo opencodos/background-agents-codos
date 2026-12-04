@@ -89,16 +89,16 @@ comments when useful.
 A review request or auto-review also writes an `open-inspect/review` commit status on the PR's head
 commit, linked to the review's session:
 
-| State     | When                                                                                     |
-| --------- | ---------------------------------------------------------------------------------------- |
-| `pending` | The review's session exists and its prompt is about to be sent                           |
-| `success` | The review's turn completed, whatever the review concluded                               |
-| `failure` | The turn did not finish (sandbox lost, timed out, cancelled) or the prompt never arrived |
+| State     | When                                                                                       |
+| --------- | ------------------------------------------------------------------------------------------ |
+| `pending` | The review holds the PR's submission lease and is about to run                             |
+| `success` | The agent published its review, or a follow-up was skipped because the PR is approved      |
+| `error`   | The review did not publish, did not start, was superseded, or the PR changed before submit |
 
-The GitHub bot writes `pending` with the main App's token and hands the head commit to the control
-plane with the review prompt; the control plane replaces it when the prompt ends. `success` means
-the agent's turn ended, not that a review was published. The status is fixed at the head commit the
-review was triggered on: a later push leaves the new head without one until its own review.
+This fork keeps its own review flow: the GitHub bot writes `pending`, the agent writes `success`
+once it has published the review, and the bot's close-out writes `error` when a turn ends without a
+published review. A completed turn alone is not `success`. The status is fixed at the head commit
+the review was triggered on: a later push gets its own review and status.
 
 When a newer review of the same PR replaces an earlier one on the same head, the earlier review's
 completion leaves the newer review's status alone. GitHub statuses have no compare-and-swap, so two

@@ -80,7 +80,7 @@ set it to `true` and deploy again to add the `CONTROL_PLANE` binding, and the co
 | `AUTOFIX_QUEUE`              | Queue                 | Durable handoff for pull request feedback eligible for Autofix                      |
 | `CONTROL_PLANE`              | Service binding       | Fetcher to the control plane worker                                                 |
 | `DEPLOYMENT_NAME`            | Plain text            | Deployment identifier for logging                                                   |
-| `WEB_APP_URL`                | Plain text (optional) | Web app base URL that review statuses link to; unset writes no review status        |
+| `WEB_APP_URL`                | Plain text (optional) | Web app base URL; this fork's review status writers don't read it                   |
 | `DEFAULT_MODEL`              | Plain text            | Model ID for new sessions (e.g., `anthropic/claude-haiku-5-5`)                      |
 | `GITHUB_BOT_USERNAME`        | Plain text            | Bot's GitHub login (e.g., `my-app[bot]`) for @mention detection and loop prevention |
 | `GITHUB_REVIEWER_USERNAME`   | Plain text (optional) | Reviewer App login (e.g., `my-reviewer[bot]`); unset uses the main App              |
