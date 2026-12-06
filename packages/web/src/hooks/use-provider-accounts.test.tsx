@@ -114,7 +114,12 @@ describe("useProviderAccounts", () => {
     );
 
     expect(browserApiFetch).not.toHaveBeenCalled();
-    expect(result.current.accounts).toMatchObject({ accounts: [], defaults: [], loading: false });
+    expect(result.current.accounts).toMatchObject({
+      accounts: [],
+      defaults: [],
+      defaultsKnown: false,
+      loading: false,
+    });
     expect(result.current.legacy).toMatchObject({ legacyKeys: [], loading: false });
   });
 
@@ -141,10 +146,16 @@ describe("useProviderAccounts", () => {
     const { result } = renderHook(() => useProviderAccounts(), { wrapper });
 
     await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.defaultsKnown).toBe(true);
     expect(result.current.providers).toEqual([
       { provider: "openai", displayName: "OpenAI", subscriptionName: "ChatGPT" },
       { provider: "xai", displayName: "xAI", subscriptionName: "SuperGrok" },
       { provider: "anthropic", displayName: "Anthropic", subscriptionName: "Claude" },
+      {
+        provider: "google-vertex",
+        displayName: "Google Vertex AI",
+        subscriptionName: "Google Vertex AI keyless access",
+      },
     ]);
     expect(browserApiFetch).toHaveBeenCalledTimes(2);
     expect(browserApiFetch).not.toHaveBeenCalledWith("/api/model-subscription-providers");

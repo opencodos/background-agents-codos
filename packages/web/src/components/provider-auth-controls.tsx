@@ -14,11 +14,13 @@ import {
   type HarnessId,
 } from "@open-inspect/shared/harnesses";
 import {
+  apiKeyCredentialName,
   formatSecretFingerprint,
   getModelProvider,
   type ModelProviderApiKeyStatus,
   type ModelProviderConnectionStatus,
 } from "@open-inspect/shared/model-providers";
+import { credentialLabel } from "@/lib/credential-copy";
 import { Label } from "@/components/ui/label";
 import { SubscriptionProviderIcon } from "@/components/subscription-provider-icon";
 import {
@@ -42,13 +44,16 @@ import {
 } from "@/components/ui/select";
 
 const POLICY = "policy"; // Only when the default connection cannot be identified.
+const UNKNOWN_DEFAULT = "default"; // Follows a default connection the caller cannot read.
+const UNKNOWN_DEFAULT_LABEL = "Default connection";
 const DEFAULT_MARKER = "Default";
 const API_KEY = "api_key"; // The default API key, when the stored keys are not listed.
 const ACCOUNT_PREFIX = "account:";
 const KEY_PREFIX = "key:";
-const DEFAULT_API_KEY_NAME = "API key";
+
 const DEFAULT_VARIANT = "select";
 const DEFAULT_DISABLED = false;
+const DEFAULT_HIDE_UNUSABLE = false;
 
 type ApiKeyStatus = NonNullable<ModelProviderConnectionStatus["apiKey"]>;
 
@@ -60,7 +65,7 @@ export function apiKeyLabel(
   const fingerprint = getModelProvider(provider)
     ?.apiKey?.fields.map((field) => formatSecretFingerprint(key.fields[field.name]))
     .find(Boolean);
-  const name = key.displayName || DEFAULT_API_KEY_NAME;
+  const name = key.displayName || credentialLabel(provider);
   return fingerprint ? `${name} (${fingerprint})` : name;
 }
 
@@ -74,6 +79,11 @@ export function ProviderAuthControls({
   disabled = DEFAULT_DISABLED,
   harness,
   apiKey,
+  hideUnusable = DEFAULT_HIDE_UNUSABLE,
+  accountsKnown = true,
+  defaultKnown = true,
+  id = `provider-auth-${provider}`,
+  helpText,
 }: {
   provider: SubscriptionProviderId;
   accounts: ModelProviderAccount[];
@@ -87,6 +97,27 @@ export function ProviderAuthControls({
   harness?: HarnessId;
   /** The provider's API key status from GET /model-providers; omit while it is unknown. */
   apiKey?: ApiKeyStatus | null;
+  /**
+   * Lists only connections that can be chosen: accounts the harness cannot use and an API key
+   * that is not connected are left out instead of shown disabled. The current selection is
+   * always listed, so a pin that is no longer usable still shows.
+   */
+  hideUnusable?: boolean;
+  /**
+   * False when the caller may not read the account list (no `provider_accounts.read`): an account
+   * pin is then shown as "Pinned account" rather than "Unavailable account", since it may be fine.
+   */
+  accountsKnown?: boolean;
+  /**
+   * False when the caller cannot read the provider's default connection (no
+   * `provider_accounts.read`, or the read failed). No connection is then labeled Default: a
+   * separate "Default connection" option follows the default, and every other option pins.
+   */
+  defaultKnown?: boolean;
+  /** The select's element ID; set it when one page renders the picker more than once. */
+  id?: string;
+  /** Replaces the note under the select (select variant), for a picker with a narrower use. */
+  helpText?: string;
 }) {
   const accountsSelectable =
     harness === undefined || harnessSupportsProviderAuth(harness, provider, "provider_account");
@@ -103,6 +134,8 @@ export function ProviderAuthControls({
     accountsSelectable
       ? account.displayName
       : `${account.displayName} (${needsLabel ? `needs ${needsLabel}` : "not supported"})`;
+  const credential = apiKeyCredentialName(provider);
+  const credentialName = credentialLabel(provider);
   const apiKeyUnavailable = apiKey !== undefined && !apiKey?.configured;
   // Each stored key is one option. Without a key list (status unknown, or a caller that may not
   // read keys) a single option stands for the default API key.
@@ -119,13 +152,15 @@ export function ProviderAuthControls({
     accountsSelectable && !defaultKeyOfConnection
       ? connected.find((account) => account.id === defaultValue?.providerAccountId)
       : undefined;
-  const defaultOption = defaultKeyOfConnection
-    ? keyOptionValue(defaultKeyOfConnection)
-    : defaultAccount
-      ? accountOptionValue(defaultAccount)
-      : defaultValue && accountsSelectable
-        ? undefined // the default account is not usable: unidentified
-        : defaultKeyOption;
+  const defaultOption = !defaultKnown
+    ? UNKNOWN_DEFAULT
+    : defaultKeyOfConnection
+      ? keyOptionValue(defaultKeyOfConnection)
+      : defaultAccount
+        ? accountOptionValue(defaultAccount)
+        : defaultValue && accountsSelectable
+          ? undefined // the default account is not usable: unidentified
+          : defaultKeyOption;
 
   const explicitKey =
     value?.mode === "api_key" && value.accountId
@@ -150,27 +185,29 @@ export function ProviderAuthControls({
     !connected.some((account) => account.id === value.accountId)
       ? value.accountId
       : undefined;
+  const missingAccountLabel = accountsKnown ? "Unavailable account" : "Pinned account";
   const withDefault = (option: string, label: string) =>
     option === defaultOption ? `${label} · ${DEFAULT_MARKER}` : label;
   const optionLabel = (option: string): string => {
     if (option === POLICY) return `Unavailable account · ${DEFAULT_MARKER}`;
+    if (option === UNKNOWN_DEFAULT) return UNKNOWN_DEFAULT_LABEL;
     if (option === API_KEY) {
       return withDefault(
         option,
-        apiKeyUnavailable ? `${DEFAULT_API_KEY_NAME} (not connected)` : DEFAULT_API_KEY_NAME
+        apiKeyUnavailable ? `${credentialName} (not connected)` : credentialName
       );
     }
     if (option.startsWith(KEY_PREFIX)) {
       const key = keys.find((item) => keyOptionValue(item) === option);
-      return withDefault(option, key ? apiKeyLabel(provider, key) : "Unavailable API key");
+      return withDefault(option, key ? apiKeyLabel(provider, key) : `Unavailable ${credential}`);
     }
     const account = connected.find((item) => accountOptionValue(item) === option);
-    return withDefault(option, account ? accountLabel(account) : "Unavailable account");
+    return withDefault(option, account ? accountLabel(account) : missingAccountLabel);
   };
   const triggerSelectionLabel = optionLabel(selected);
   const onlyApiKeyNote =
     !accountsSelectable && connected.length > 0
-      ? `Connected accounts need ${needsLabel || "another harness"}; only the API key can be used here.`
+      ? `Connected accounts need ${needsLabel || "another harness"}; only the ${credential} can be used here.`
       : undefined;
   const providerName = SUBSCRIPTION_PROVIDER_DISPLAY_METADATA[provider].displayName;
   const handleChange = (next: string) => {
@@ -182,13 +219,16 @@ export function ProviderAuthControls({
       onChange({ mode: "api_key", accountId: next.slice(KEY_PREFIX.length) });
     } else onChange({ mode: "provider_account", accountId: next.slice(ACCOUNT_PREFIX.length) });
   };
-  const options: { value: string; label: string; title?: string; disabled: boolean }[] = [
+  const allOptions: { value: string; label: string; title?: string; disabled: boolean }[] = [
     ...(selected === POLICY ? [{ value: POLICY, label: optionLabel(POLICY), disabled: true }] : []),
+    ...(defaultKnown
+      ? []
+      : [{ value: UNKNOWN_DEFAULT, label: UNKNOWN_DEFAULT_LABEL, disabled: false }]),
     ...(missingKeyId
       ? [
           {
             value: `${KEY_PREFIX}${missingKeyId}`,
-            label: "Unavailable API key",
+            label: `Unavailable ${credential}`,
             disabled: true,
           },
         ]
@@ -197,7 +237,7 @@ export function ProviderAuthControls({
       ? [
           {
             value: `${ACCOUNT_PREFIX}${missingAccountId}`,
-            label: "Unavailable account",
+            label: missingAccountLabel,
             disabled: true,
           },
         ]
@@ -216,6 +256,9 @@ export function ProviderAuthControls({
         }))
       : [{ value: API_KEY, label: optionLabel(API_KEY), disabled: apiKeyUnavailable }]),
   ];
+  const options = hideUnusable
+    ? allOptions.filter((option) => !option.disabled || option.value === selected)
+    : allOptions;
 
   if (variant === "menu") {
     return (
@@ -270,15 +313,12 @@ export function ProviderAuthControls({
 
   return (
     <div className="space-y-1.5">
-      <Label htmlFor={`provider-auth-${provider}`} className="flex items-center gap-1.5">
+      <Label htmlFor={id} className="flex items-center gap-1.5">
         <SubscriptionProviderIcon provider={provider} className="size-4" />
         authentication
       </Label>
       <Select value={selected} onValueChange={handleChange} disabled={disabled}>
-        <SelectTrigger
-          id={`provider-auth-${provider}`}
-          aria-label={`${providerName} authentication`}
-        >
+        <SelectTrigger id={id} aria-label={`${providerName} authentication`}>
           <SelectValue />
         </SelectTrigger>
         <SelectContent>
@@ -295,9 +335,10 @@ export function ProviderAuthControls({
         </SelectContent>
       </Select>
       <p className="text-xs text-muted-foreground">
-        {accountsSelectable
-          ? "Provider-account mode overrides this provider's API key for the session."
-          : `${getHarnessLabel(harness!)} runs ${providerName} on its API key; connected accounts need ${needsLabel || "another harness"}.`}
+        {helpText ??
+          (accountsSelectable
+            ? `Provider-account mode overrides this provider's ${credential} for the session.`
+            : `${getHarnessLabel(harness!)} runs ${providerName} on its ${credential}; connected accounts need ${needsLabel || "another harness"}.`)}
       </p>
     </div>
   );

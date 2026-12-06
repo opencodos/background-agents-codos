@@ -5,15 +5,16 @@ import {
   type ApiKeyFieldStatus,
   type ApiKeyFieldValue,
   type ModelProviderApiKeyStatus,
-  connectedProviderIds,
+  providerConnectionsFromStatuses,
   type ModelProviderConnectionStatus,
-  type ModelProviderId,
+  type ProviderConnection,
 } from "@open-inspect/shared/model-providers";
 import { isNoopProviderEnabled } from "@open-inspect/shared/models";
 import {
   listConfiguredApiKeyProviders,
   listProviderApiKeysTolerant,
 } from "../db/provider-api-keys";
+import { describeApiKeyFields } from "./credential-identity";
 import type { SqlDatabase } from "../db/sql-database";
 import type { Env } from "../types";
 
@@ -62,11 +63,46 @@ export async function getModelProviderConnectionStatuses(
   );
 }
 
-export async function getConnectedProviderIds(
+/**
+ * Which credential kinds each connected provider has, for admission checks. Whether a harness can
+ * use them is decided by `isProviderConnectedForHarness` (shared harnesses).
+ */
+export async function getProviderConnections(
   db: SqlDatabase,
   env: ConnectionStatusEnv
-): Promise<ModelProviderId[]> {
-  return connectedProviderIds(await getModelProviderConnectionStatuses(db, env));
+): Promise<ProviderConnection[]> {
+  return providerConnectionsFromStatuses(await getModelProviderConnectionStatuses(db, env));
+}
+
+/** How long a session Durable Object reuses provider connections it read. */
+export const PROVIDER_CONNECTIONS_CACHE_TTL_MS = 30_000;
+
+/**
+ * Provider connections read at most once per `ttlMs`, for hot paths such as prompt dispatch in a
+ * session Durable Object. A failed read is not cached: the next call reads again. A connection
+ * change takes up to `ttlMs` to reach a session; credentials are still resolved fresh when the
+ * sandbox starts, so a provider disconnected in that window fails there instead.
+ */
+export function createProviderConnectionsCache(
+  read: () => Promise<ProviderConnection[]>,
+  options: { ttlMs?: number; now?: () => number } = {}
+): () => Promise<ProviderConnection[]> {
+  const ttlMs = options.ttlMs ?? PROVIDER_CONNECTIONS_CACHE_TTL_MS;
+  const now = options.now ?? Date.now;
+  let cached: { value: ProviderConnection[]; expiresAt: number } | null = null;
+  let pending: Promise<ProviderConnection[]> | null = null;
+  return async () => {
+    if (cached && now() < cached.expiresAt) return cached.value;
+    pending ??= read()
+      .then((value) => {
+        cached = { value, expiresAt: now() + ttlMs };
+        return value;
+      })
+      .finally(() => {
+        pending = null;
+      });
+    return pending;
+  };
 }
 
 /** Secrets shorter than this reveal too much of themselves in a last-4 hint. */
@@ -103,16 +139,30 @@ function fieldStatuses(
   stored: Record<string, ApiKeyFieldValue>
 ): Record<string, ApiKeyFieldStatus> {
   const fields: Record<string, ApiKeyFieldStatus> = {};
+  const { keyIds, projectIds } = describeApiKeyFields(provider, stored);
   for (const field of provider.apiKey?.fields ?? []) {
     const value = stored[field.name];
     if (field.type === "secret") {
       const set = typeof value === "string" && value.length > 0;
-      fields[field.name] = {
-        kind: "secret",
-        set,
-        ...(set && value.length >= MIN_SECRET_LENGTH_FOR_LAST4 ? { last4: value.slice(-4) } : {}),
-        ...(set && secretHint(value) ? { hint: secretHint(value) } : {}),
-      };
+      const keyId = keyIds[field.name];
+      const projectId = projectIds[field.name];
+      // A structured secret never gets tail fingerprints (the tail of a JSON blob is noise): it
+      // shows its key id, or nothing when it has none.
+      fields[field.name] = field.identity
+        ? {
+            kind: "secret",
+            set,
+            ...(set && keyId ? { keyId } : {}),
+            ...(set && projectId ? { projectId } : {}),
+          }
+        : {
+            kind: "secret",
+            set,
+            ...(set && value.length >= MIN_SECRET_LENGTH_FOR_LAST4
+              ? { last4: value.slice(-4) }
+              : {}),
+            ...(set && secretHint(value) ? { hint: secretHint(value) } : {}),
+          };
     } else if (value !== undefined) {
       fields[field.name] = { kind: "value", value };
     }

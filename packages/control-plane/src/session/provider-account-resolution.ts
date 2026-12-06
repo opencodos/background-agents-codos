@@ -1,5 +1,6 @@
 import {
   SUBSCRIPTION_PROVIDER_IDS,
+  isLazySubscriptionProvider,
   type ModelProviderSelections,
   type SubscriptionProviderId,
 } from "@open-inspect/shared/types/provider-accounts";
@@ -9,7 +10,7 @@ import {
   type HarnessId,
 } from "@open-inspect/shared/harnesses";
 import { ProviderDefaultStore } from "../db/provider-account-defaults";
-import { apiKeyExists } from "../db/provider-api-keys";
+import { providerApiKeyLookup } from "../db/provider-api-keys";
 import { ModelProviderAccountStore } from "../db/model-provider-accounts";
 import type { SessionModelProviderAuthInput } from "../model-provider-accounts/provider-auth-contracts";
 import type { SqlDatabase } from "../db/sql-database";
@@ -157,9 +158,29 @@ export async function resolveProviderAccountSelections(
     stores.adapters,
     stores.apiKeys
   );
-  return Promise.all(
+  const resolved = await Promise.all(
     SUBSCRIPTION_PROVIDER_IDS.map((provider) => resolveProvider(provider, input, stores, policy))
   );
+  return resolved.filter((auth) => !isNoOpLazyProviderAuth(auth, input));
+}
+
+/**
+ * A lazy provider's snapshot row is written only for an explicit selection: a
+ * provider_account pin (explicit or the installation default) or an api_key
+ * with an explicitly pinned key. Anything else is the default and stays
+ * absent, resolved at use time. So, unlike the eager providers whose default
+ * key is frozen into the row, an unpinned lazy session follows whichever
+ * default credential is current when its sandbox starts; explicit pins stay
+ * frozen.
+ */
+function isNoOpLazyProviderAuth(
+  auth: SessionModelProviderAuthInput,
+  input: ProviderAccountResolutionInput
+): boolean {
+  if (!isLazySubscriptionProvider(auth.provider)) return false;
+  if (auth.authMode === "provider_account") return false;
+  const explicit = input.explicit?.[auth.provider];
+  return !(explicit?.mode === "api_key" && explicit.accountId !== undefined);
 }
 
 export function resolveSessionProviderAuth(
@@ -170,6 +191,6 @@ export function resolveSessionProviderAuth(
     defaults: new ProviderDefaultStore(db),
     accounts: new ModelProviderAccountStore(db),
     adapters: modelProviderAccountAdapterRegistry,
-    apiKeys: { exists: (provider, keyId) => apiKeyExists(db, provider, keyId) },
+    apiKeys: providerApiKeyLookup(db),
   });
 }
