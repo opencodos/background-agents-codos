@@ -284,7 +284,7 @@ export async function handleCreateSession(
   // consume only that exact subject; it must never perform late identity
   // selection from body profile fields.
   const userStore = new UserStore(ctx.db);
-  if (review?.success && !review.data.autoReview) {
+  if (review?.success) {
     if (repoId === null) return error("Could not resolve the GitHub review repository", 400);
     const linked = await findLinkedGitHubReviewTeam(ctx.db, repoId, review.data.pullNumber);
     if (linked?.team_id) return json({ error: "Not a team member", code: "not_member" }, 403);

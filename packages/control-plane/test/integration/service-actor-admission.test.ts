@@ -5,6 +5,8 @@ import { emptyAdmissionRules, type AdmissionRules } from "@open-inspect/shared/a
 import { AdmissionPolicyStore } from "../../src/db/admission-policy-store";
 import { IntegrationSettingsStore } from "../../src/db/integration-settings";
 import { SessionIndexStore } from "../../src/db/session-index";
+import { SessionPullRequestStore } from "../../src/db/session-pull-request-store";
+import { TeamStore } from "../../src/db/teams";
 import { UserStore } from "../../src/db/user-store";
 import { GitHubSourceControlProvider } from "../../src/source-control/providers/github-provider";
 import type { WorkerBindings } from "../../src/cloudflare/platform";
@@ -423,6 +425,69 @@ describe("GitHub actor admission", () => {
     expect(response.status).toBe(status);
     await expectNoEnrollment();
   });
+
+  it.each([false, true])(
+    "rejects an unenrolled bot review of a team-linked PR (autoReview: %s)",
+    async (autoReview) => {
+      await new IntegrationSettingsStore(env.DB).setGlobal("github", {
+        defaults: { additionalTriggerUsers: ["devin[bot]"], autoReviewOnOpen: true },
+      });
+      const repoId = 12345;
+      const repository = { repoId, repoOwner: review.repoOwner, repoName: review.repoName };
+      vi.spyOn(GitHubSourceControlProvider.prototype, "checkRepositoryAccess").mockResolvedValue({
+        ...repository,
+        defaultBranch: "main",
+      });
+      const team = await new TeamStore(env.DB).create({
+        name: "Review team",
+        slug: "review-team",
+        joinPolicy: "invite_only",
+      });
+      const sessionId = "team-linked-session";
+      await new SessionIndexStore(env.DB).create({
+        id: sessionId,
+        title: null,
+        ...repository,
+        model: TEST_MODELS.default,
+        reasoningEffort: null,
+        baseBranch: "main",
+        status: "completed",
+        ownerTeamId: team.id,
+        visibility: "team",
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      await new SessionPullRequestStore(env.DB).upsert({
+        artifactId: "team-linked-pr",
+        sessionId,
+        repositoryExternalId: String(repoId),
+        repoOwner: review.repoOwner,
+        repoName: review.repoName,
+        prNumber: review.pullNumber,
+        url: "https://github.com/acme/widgets/pull/42",
+        lifecycleState: "open",
+        isDraft: false,
+        headBranch: "feature",
+        baseBranch: "main",
+        headSha: null,
+        providerCreatedAt: null,
+        providerUpdatedAt: null,
+        mergedAt: null,
+        closedAt: null,
+        createdAt: 1,
+        updatedAt: 1,
+      });
+      const response = await actorRequest(
+        "github",
+        { ...review, autoReview },
+        {},
+        reviewPath,
+        "158243242"
+      );
+      expect(response.status).toBe(403);
+      await expect(response.json()).resolves.toMatchObject({ code: "not_member" });
+    }
+  );
 
   it("does not treat a GitHub bot profile email as proof of admission", async () => {
     const response = await actorRequest("github", { email: "ada@corp.test" });
