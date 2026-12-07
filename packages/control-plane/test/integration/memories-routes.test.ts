@@ -76,6 +76,15 @@ async function session(
 
 describe("memory HTTP lifecycle and session boundaries", () => {
   beforeEach(cleanD1Tables);
+  it("denies sandbox boot memory for a suspended owner even when nothing is pinned", async () => {
+    const sandbox = await session("suspended-empty");
+    const selection = await new SessionMemorySelectionStore(env.DB).loadSelection(
+      "suspended-empty"
+    );
+    expect(selection?.selection.items).toEqual([]);
+    await env.DB.prepare("UPDATE users SET suspended_at = 1 WHERE id = ?").bind(OWNER).run();
+    expect((await sandbox("")).status).toBe(403);
+  });
   it("paginates management records and rejects unbounded page sizes", async () => {
     for (let i = 0; i < 3; i++) await createMemory();
     const first = (await (await request("/memories?limit=2")).json()) as {
