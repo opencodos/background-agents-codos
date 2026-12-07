@@ -556,6 +556,16 @@ describe("SessionMemoryService.renderedContext", () => {
     await expect(service.renderedContext("session")).rejects.toThrow(MemoryAccessError);
   });
 
+  it("denies empty boot memory to an unowned agent outside a bot review", async () => {
+    const selection = await emptySelection(1);
+    const { service } = setup({
+      loaded: { selection, drift: [], entries: [] },
+      session: memorySession({ principal: { userId: null }, isChildSession: true }),
+      readable: [false],
+    });
+    await expect(service.renderedContext("session")).rejects.toThrow(MemoryAccessError);
+  });
+
   it("keeps pinned personal records after the owner opts out", async () => {
     const { service, deps } = setup({
       loaded,
