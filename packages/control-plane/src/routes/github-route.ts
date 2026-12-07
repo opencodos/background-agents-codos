@@ -1,5 +1,6 @@
 import { Hono } from "hono";
 import { z } from "zod";
+import { SessionPullRequestStore } from "../db/session-pull-request-store";
 import { UserStore } from "../db/user-store";
 import { TeamStore } from "../db/teams";
 import { TeamRepositoryGrantStore } from "../db/team-repository-grants";
@@ -27,8 +28,25 @@ const WORKSPACE_ROUTE = { teamId: null, via: "workspace" } as const;
 export async function findLinkedGitHubReviewTeam(
   db: RouteContext<{ kind: "service" }>["db"],
   repositoryId: number,
-  pullNumber: number
+  pullNumber: number,
+  repository?: { repoOwner: string; repoName: string }
 ) {
+  if (repository) {
+    const linked = await new SessionPullRequestStore(db).getByIdentity({
+      ...repository,
+      repositoryExternalId: String(repositoryId),
+      prNumber: pullNumber,
+    });
+    if (!linked) return null;
+    return teamIdRowSchema
+      .nullable()
+      .parse(
+        await db
+          .prepare("SELECT owner_team_id AS team_id FROM sessions WHERE id = ?")
+          .bind(linked.sessionId)
+          .first()
+      );
+  }
   return teamIdRowSchema.nullable().parse(
     await db
       .prepare(

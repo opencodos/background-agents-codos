@@ -285,8 +285,13 @@ export async function handleCreateSession(
   // selection from body profile fields.
   const userStore = new UserStore(ctx.db);
   if (review?.success) {
-    if (repoId === null) return error("Could not resolve the GitHub review repository", 400);
-    const linked = await findLinkedGitHubReviewTeam(ctx.db, repoId, review.data.pullNumber);
+    if (repoId === null || repoOwner === null || repoName === null) {
+      return error("Could not resolve the GitHub review repository", 400);
+    }
+    const linked = await findLinkedGitHubReviewTeam(ctx.db, repoId, review.data.pullNumber, {
+      repoOwner,
+      repoName,
+    });
     if (linked?.team_id) return json({ error: "Not a team member", code: "not_member" }, 403);
   }
   const resolution = review ? null : requireAdmittedCanonicalUserId(ctx, enforced);

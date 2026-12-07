@@ -426,9 +426,13 @@ describe("GitHub actor admission", () => {
     await expectNoEnrollment();
   });
 
-  it.each([false, true])(
-    "rejects an unenrolled bot review of a team-linked PR (autoReview: %s)",
-    async (autoReview) => {
+  it.each([
+    { autoReview: false, legacy: false },
+    { autoReview: true, legacy: false },
+    { autoReview: true, legacy: true },
+  ])(
+    "rejects an unenrolled bot review of a team-linked PR (autoReview: $autoReview, legacy: $legacy)",
+    async ({ autoReview, legacy }) => {
       await new IntegrationSettingsStore(env.DB).setGlobal("github", {
         defaults: { additionalTriggerUsers: ["devin[bot]"], autoReviewOnOpen: true },
       });
@@ -460,9 +464,9 @@ describe("GitHub actor admission", () => {
       await new SessionPullRequestStore(env.DB).upsert({
         artifactId: "team-linked-pr",
         sessionId,
-        repositoryExternalId: String(repoId),
-        repoOwner: review.repoOwner,
-        repoName: review.repoName,
+        repositoryExternalId: legacy ? null : String(repoId),
+        repoOwner: legacy ? review.repoOwner.toUpperCase() : review.repoOwner,
+        repoName: legacy ? review.repoName.toUpperCase() : review.repoName,
         prNumber: review.pullNumber,
         url: "https://github.com/acme/widgets/pull/42",
         lifecycleState: "open",
