@@ -28,10 +28,7 @@ function claim(sessionId: string, pullNumber = PULL_NUMBER) {
 const BOT_ACTOR = "github:1001";
 const UNENROLLED_BOT_ACTOR = "github:1002";
 
-/** A review session created through the bot's own session API, as production creates it. */
-async function createReviewSession(
-  target: { teamId?: string; botPullNumber?: number } = {}
-): Promise<string> {
+function requestReviewSession(target: { teamId?: string; botPullNumber?: number } = {}) {
   vi.spyOn(GitHubSourceControlProvider.prototype, "checkRepositoryAccess").mockResolvedValue({
     repoId: REPOSITORY_ID,
     repoOwner: "acme",
@@ -40,7 +37,7 @@ async function createReviewSession(
   });
   const fallback = target.botPullNumber !== undefined;
   const path = fallback ? "/internal/github-bot/reviews" : "/sessions";
-  const created = await serviceFetch(`${BASE}${path}`, {
+  return serviceFetch(`${BASE}${path}`, {
     service: "github-bot",
     method: "POST",
     actor: fallback ? UNENROLLED_BOT_ACTOR : BOT_ACTOR,
@@ -54,6 +51,13 @@ async function createReviewSession(
         : { githubReview: true, teamId: target.teamId }),
     }),
   });
+}
+
+/** A review session created through the bot's own session API, as production creates it. */
+async function createReviewSession(
+  target: { teamId?: string; botPullNumber?: number } = {}
+): Promise<string> {
+  const created = await requestReviewSession(target);
   expect(created.status, await created.clone().text()).toBe(201);
   return (await created.json<{ sessionId: string }>()).sessionId;
 }
@@ -152,6 +156,7 @@ describe("POST /github/reviews/supersede", () => {
 
     const current = await createReviewSession({ teamId: team.id });
     const pending = await createReviewSession({ teamId: team.id });
+    const fallback = await createReviewSession({ botPullNumber: PULL_NUMBER });
     expect((await claim(current)).status).toBe(200);
     await env.DB.prepare(
       `INSERT INTO github_pr_review_sessions
@@ -161,7 +166,9 @@ describe("POST /github/reviews/supersede", () => {
       .bind(pending, REPOSITORY_ID, PULL_NUMBER, current)
       .run();
 
-    const fallback = await createReviewSession({ botPullNumber: PULL_NUMBER });
+    const rejected = await requestReviewSession({ botPullNumber: PULL_NUMBER });
+    expect(rejected.status).toBe(403);
+    await expect(rejected.json()).resolves.toMatchObject({ code: "not_member" });
     const attempted = await claim(fallback);
     expect(attempted.status).toBe(200);
     await expect(attempted.json()).resolves.toEqual({
