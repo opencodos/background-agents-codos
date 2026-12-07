@@ -13,6 +13,7 @@ import type { WorkerBindings } from "../../src/cloudflare/platform";
 import { seedSearchFacts } from "../conformance/memory-search-fixtures";
 import { cleanD1Tables } from "./cleanup";
 import { routeRequest, seedSandboxAuthHash, serviceRequestHeaders } from "./helpers";
+import { seedPrompt } from "./memory-test-helpers";
 import { seedEnvironment, seedTeam } from "./ownership-test-helpers";
 
 async function actorRequest(
@@ -402,7 +403,7 @@ describe("GitHub actor admission", () => {
     expect(await enrollment.json()).toMatchObject({ code: "actor_admission_denied" });
   });
 
-  it("provides empty boot memory to a dedicated bot review without granting memory access", async () => {
+  it.each([false, true])("boots reviews with no memory access (child=%s)", async (spawn) => {
     await new IntegrationSettingsStore(env.DB).setGlobal("github", {
       defaults: { additionalTriggerUsers: ["devin[bot]"] },
     });
@@ -423,9 +424,30 @@ describe("GitHub actor admission", () => {
     ]);
     const response = await actorRequest("github", review, {}, reviewPath, "158243242");
     expect(response.status, await response.clone().text()).toBe(201);
-    const { sessionId } = await response.json<{ sessionId: string }>();
+    let { sessionId } = await response.json<{ sessionId: string }>();
     const stub = env.SESSION.get(env.SESSION.idFromName(sessionId));
     await seedSandboxAuthHash(stub, { authToken: "review-token", sandboxId: "review-sandbox" });
+    if (spawn) {
+      const parentSessionId = sessionId;
+      await seedPrompt(stub, null);
+      const child = await SELF.fetch(`https://test.local/sessions/${parentSessionId}/children`, {
+        method: "POST",
+        headers: { Authorization: "Bearer review-token", "Content-Type": "application/json" },
+        body: JSON.stringify({ title: "Child review", prompt: "Check the tests" }),
+      });
+      expect(child.status, await child.clone().text()).toBe(201);
+      ({ sessionId } = await child.json<{ sessionId: string }>());
+      expect(await new SessionIndexStore(env.DB).get(sessionId)).toMatchObject({
+        parentSessionId,
+        spawnSource: "agent",
+        userId: null,
+        ownerTeamId: null,
+      });
+      await seedSandboxAuthHash(env.SESSION.get(env.SESSION.idFromName(sessionId)), {
+        authToken: "review-token",
+        sandboxId: "review-child-sandbox",
+      });
+    }
     const sandbox = (path = "", body?: object) =>
       SELF.fetch(`https://test.local/sessions/${sessionId}/sandbox-memory${path}`, {
         method: body === undefined ? "GET" : "POST",
