@@ -89,6 +89,7 @@ describe("D1 SessionIndexStore", () => {
         provider: "anthropic",
         auth_mode: "api_key",
         provider_account_id: null,
+        api_key_account_id: null,
         selection_source: "api_key_fallback",
         inherited_from_session_id: null,
         created_at: now,
@@ -98,6 +99,7 @@ describe("D1 SessionIndexStore", () => {
         provider: "openai",
         auth_mode: "api_key",
         provider_account_id: null,
+        api_key_account_id: null,
         selection_source: "fallback_api_key",
         inherited_from_session_id: null,
         created_at: now,
@@ -107,6 +109,7 @@ describe("D1 SessionIndexStore", () => {
         provider: "xai",
         auth_mode: "api_key",
         provider_account_id: null,
+        api_key_account_id: null,
         selection_source: "unattended_policy",
         inherited_from_session_id: null,
         created_at: now,
@@ -125,6 +128,48 @@ describe("D1 SessionIndexStore", () => {
       store.getProviderAuthForProvider("session-provider-auth", "anthropic")
     ).resolves.toEqual(providerAuth[0]);
     await expect(store.getCompleteProviderAuth("missing-session")).rejects.toThrow(/incomplete/);
+  });
+
+  it("treats the google-vertex snapshot row as lazy and the eager providers as required", async () => {
+    const store = new SessionIndexStore(env.DB);
+    const base = {
+      ownerTeamId: null,
+      visibility: "workspace" as const,
+      title: null,
+      repoOwner: null,
+      repoName: null,
+      model: TEST_MODELS.default,
+      reasoningEffort: null,
+      baseBranch: null,
+      status: "created" as const,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    };
+    const eager = [
+      { provider: "anthropic" as const, authMode: "api_key" as const, selectionSource: "x" },
+      { provider: "openai" as const, authMode: "api_key" as const, selectionSource: "x" },
+      { provider: "xai" as const, authMode: "api_key" as const, selectionSource: "x" },
+    ];
+
+    await store.create({ ...base, id: "lazy-absent", providerAuth: eager });
+    await expect(store.getCompleteProviderAuth("lazy-absent")).resolves.toHaveLength(3);
+    await expect(store.getProviderAuthForProvider("lazy-absent", "google-vertex")).resolves.toBe(
+      null
+    );
+
+    const pin = {
+      provider: "google-vertex" as const,
+      authMode: "api_key" as const,
+      selectionSource: "explicit",
+    };
+    await store.create({ ...base, id: "lazy-present", providerAuth: [...eager, pin] });
+    await expect(
+      store.getProviderAuthForProvider("lazy-present", "google-vertex")
+    ).resolves.toEqual(pin);
+
+    await expect(
+      store.create({ ...base, id: "eager-missing", providerAuth: [eager[0]!, eager[1]!, pin] })
+    ).rejects.toThrow(/eager subscription provider/);
   });
 
   it("atomically admits only one concurrent terminal-child resume for one remaining slot", async () => {

@@ -264,6 +264,40 @@ from the environment and to its image builds. Only the session-scoped integratio
 | ----------------------------------------------- | -------------- | ----------------------------------- |
 | `/integration-settings/:id/environments/:envId` | GET/PUT/DELETE | Environment-level setting overrides |
 
+### Target classification (Slack, Linear)
+
+The Slack and Linear bots pick a launch target with a model chosen in their global integration
+settings (`defaults.classificationModel`, required on every global save). The control plane makes
+the call with the provider's stored API key; subscriptions cannot be used.
+`GET /integration-settings/{slack,linear}` adds `status: { configured, botDeployed, issues }`.
+
+| Endpoint                        | Method | Description                                              |
+| ------------------------------- | ------ | -------------------------------------------------------- |
+| `/integrations/slack/classify`  | POST   | Classify a Slack prompt (`{ prompt }`); slack-bot only   |
+| `/integrations/linear/classify` | POST   | Classify a Linear prompt (`{ prompt }`); linear-bot only |
+
+Configuration errors answer 409 with a `code`, and the bots show the `error` text as an admin
+notice: `classification_not_configured`, `classification_model_unsupported`,
+`provider_not_connected`, `provider_selection_unavailable`, `provider_auth_failed` (the provider
+answered HTTP 401 or 403 to the stored key) and `classification_model_unavailable` (HTTP 404: the
+provider has no such model for the key). Other provider failures (a timeout, another status, a
+refusal, or malformed output) answer 502 `classification_failed`; a settings or credential storage
+failure answers 503 `classification_unavailable`. See `@open-inspect/shared/classification`.
+
+**Rolling back to an image without classification settings:** the previous image's strict settings
+schema rejects `defaults.classificationModel`, so every read of the Slack and Linear settings rows
+fails there once a model is saved. Before restoring that image, remove only that key from both rows,
+which keeps the other settings:
+
+```sql
+UPDATE integration_settings
+SET settings = json_remove(settings, '$.defaults.classificationModel')
+WHERE integration_id IN ('slack', 'linear');
+```
+
+Run it with `wrangler d1 execute <database> --remote --command "…"`. After rolling forward again,
+choose the classification model in each integration's settings.
+
 ### Image Builds
 
 One scope-generic route family manages prebuilt images for both scope kinds — `repo` (a
@@ -834,7 +868,11 @@ Two independent checks bound what a token can do, and both must pass:
   its requirements is decided by permissions a token may be granted. Each requirement is checked on
   its own, so a requirement decided by ownership (collaborator or visibility management) or by team
   membership is refused even beside a grantable permission. A grant can therefore always narrow what
-  an opted-in route allows.
+  an opted-in route allows. A route every active user may call (`active-global`) has no requirement
+  a grant could narrow, so its opt-in must carry its own grantable permissions,
+  `personalAccessTokens: { accept: true, requires: [...] }`, which apply to a token alone; browser
+  users and services are admitted as before. `/me/teams` and `/model-preferences` require
+  `sessions.create` this way.
 - **The token holds the permission.** Admission loads the owner's effective authorization as usual,
   then narrows its permissions to the intersection with the token's grant. Every downstream
   permission, scoped-permission, and resource check reads the narrowed set, so a token never exceeds
@@ -849,6 +887,10 @@ pins this list, so adding to it is a visible change:
 - a session's lifecycle: `POST /sessions/:id/{stop,archive,unarchive}` and
   `PATCH /sessions/:id/title`
 - reading child sessions: `GET /sessions/:id/children` and `/sessions/:id/children/:childId`
+- what a new session is started from: `GET /me/teams` and `GET /model-preferences`, which a token
+  reaches only with `sessions.create`, and `GET /repos` and `GET /environments`. For a token,
+  `/me/teams` reports only capabilities it can act on: no team management, team repositories only
+  with `repositories.read`, and `canListAllTeams` only with `sessions.read`
 - reading automations: `GET /automations` and `/automations/:id{,/invocations,/runs/:runId}`
 - reading skills: `GET /skills` and `/skills/:id`
 - reading the analytics dashboard: `GET /analytics/dashboard`

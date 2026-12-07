@@ -19,7 +19,7 @@ import { assertD1QueryParameterLimit, MAX_D1_QUERY_PARAMETERS } from "./query-li
 import type { TeamsEnforcementMode } from "../authorization/teams-enforcement";
 import {
   sessionModelProviderAuthSchema,
-  SUBSCRIPTION_PROVIDER_IDS,
+  EAGER_SUBSCRIPTION_PROVIDER_IDS,
 } from "@open-inspect/shared/types/provider-accounts";
 import type { Pinned } from "../session/pinned";
 import type { SessionSkillManifestInput } from "../session/skill-resolution";
@@ -197,6 +197,7 @@ interface SessionModelProviderAuthRow {
   provider: string;
   auth_mode: string;
   provider_account_id: string | null;
+  api_key_account_id: string | null;
   selection_source: string;
   inherited_from_session_id: string | null;
 }
@@ -219,6 +220,7 @@ function toProviderAuth(row: SessionModelProviderAuthRow): SessionModelProviderA
     provider: row.provider,
     authMode: row.auth_mode,
     ...(row.provider_account_id ? { providerAccountId: row.provider_account_id } : {}),
+    ...(row.api_key_account_id ? { apiKeyAccountId: row.api_key_account_id } : {}),
     selectionSource: row.selection_source,
   });
   return {
@@ -229,12 +231,13 @@ function toProviderAuth(row: SessionModelProviderAuthRow): SessionModelProviderA
   };
 }
 
+/**
+ * Eager providers must all be present; lazy providers (google-vertex) may be
+ * absent, which means no explicit selection.
+ */
 function isCompleteProviderAuth(providerAuth: readonly SessionModelProviderAuthInput[]): boolean {
-  return (
-    providerAuth.length === SUBSCRIPTION_PROVIDER_IDS.length &&
-    SUBSCRIPTION_PROVIDER_IDS.every((provider) =>
-      providerAuth.some((auth) => auth.provider === provider)
-    )
+  return EAGER_SUBSCRIPTION_PROVIDER_IDS.every((provider) =>
+    providerAuth.some((auth) => auth.provider === provider)
   );
 }
 
@@ -289,7 +292,9 @@ export class SessionIndexStore {
       providers.add(auth.provider);
     }
     if (session.providerAuth && !isCompleteProviderAuth(session.providerAuth)) {
-      throw new Error("Session provider auth snapshot must include every subscription provider");
+      throw new Error(
+        "Session provider auth snapshot must include every eager subscription provider"
+      );
     }
 
     const sessionStmt = this.db
@@ -350,12 +355,13 @@ export class SessionIndexStore {
       this.db
         .prepare(
           `INSERT INTO session_model_provider_auth (
-             session_id, provider, auth_mode, provider_account_id, selection_source,
-             inherited_from_session_id, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?)
+             session_id, provider, auth_mode, provider_account_id, api_key_account_id,
+             selection_source, inherited_from_session_id, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT (session_id, provider) DO UPDATE SET
              auth_mode = excluded.auth_mode,
              provider_account_id = excluded.provider_account_id,
+             api_key_account_id = excluded.api_key_account_id,
              selection_source = excluded.selection_source,
              inherited_from_session_id = excluded.inherited_from_session_id,
              created_at = excluded.created_at`
@@ -365,6 +371,7 @@ export class SessionIndexStore {
           auth.provider,
           auth.authMode,
           "providerAccountId" in auth ? auth.providerAccountId : null,
+          "apiKeyAccountId" in auth ? (auth.apiKeyAccountId ?? null) : null,
           auth.selectionSource,
           auth.inheritedFromSessionId ?? null,
           session.createdAt
@@ -549,7 +556,7 @@ export class SessionIndexStore {
   private async getProviderAuth(sessionId: string): Promise<SessionModelProviderAuthInput[]> {
     const result = await this.db
       .prepare(
-        `SELECT provider, auth_mode, provider_account_id, selection_source,
+        `SELECT provider, auth_mode, provider_account_id, api_key_account_id, selection_source,
                 inherited_from_session_id
          FROM session_model_provider_auth
          WHERE session_id = ? ORDER BY provider`
@@ -573,7 +580,7 @@ export class SessionIndexStore {
   ): Promise<SessionModelProviderAuthInput | null> {
     const row = await this.db
       .prepare(
-        `SELECT provider, auth_mode, provider_account_id, selection_source,
+        `SELECT provider, auth_mode, provider_account_id, api_key_account_id, selection_source,
                 inherited_from_session_id
          FROM session_model_provider_auth
          WHERE session_id = ? AND provider = ?`

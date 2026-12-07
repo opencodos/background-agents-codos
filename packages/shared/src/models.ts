@@ -634,6 +634,67 @@ export const MODEL_CATALOG = [
     ],
   },
   {
+    category: "Google Vertex AI",
+    enabledByDefault: false,
+    models: [
+      // Claude on Vertex: ids carry the "@" version suffix Vertex requires.
+      {
+        id: "google-vertex/claude-haiku-5-5@default",
+        name: "Claude Haiku 5.5 (Vertex)",
+        description: "Fast and efficient, on Google Vertex AI",
+        reasoning: {
+          efforts: ["none", "low", "medium", "high", "xhigh", "max"],
+          default: "high",
+        },
+      },
+      {
+        id: "google-vertex/claude-sonnet-5-5@default",
+        name: "Claude Sonnet 5.5 (Vertex)",
+        description: "Balanced and intelligent, on Google Vertex AI",
+        reasoning: {
+          efforts: ["low", "medium", "high", "xhigh", "max"],
+          default: "high",
+        },
+      },
+      {
+        id: "google-vertex/claude-opus-5-5@default",
+        name: "Claude Opus 5.5 (Vertex)",
+        description: "Long-running agentic coding, on Google Vertex AI",
+        reasoning: {
+          efforts: ["low", "medium", "high", "xhigh", "max"],
+          default: "high",
+        },
+      },
+      {
+        id: "google-vertex/claude-fable-5-2@default",
+        name: "Claude Fable 5.2 (Vertex)",
+        description: "Most capable Claude, on Google Vertex AI",
+        reasoning: {
+          efforts: ["low", "medium", "high", "xhigh", "max"],
+          default: "high",
+        },
+      },
+      {
+        id: "google-vertex/gemini-4-carbon",
+        name: "Gemini 4 Carbon",
+        description: "Most capable Gemini, on Google Vertex AI",
+        reasoning: { efforts: ["low", "medium", "high"], default: "high" },
+      },
+      {
+        id: "google-vertex/gemini-4-neon",
+        name: "Gemini 4 Neon",
+        description: "Balanced Gemini, on Google Vertex AI",
+        reasoning: { efforts: ["low", "medium", "high", "xhigh"], default: "high" },
+      },
+      {
+        id: "google-vertex/gemini-4-hydrogen",
+        name: "Gemini 4 Hydrogen",
+        description: "Cheapest Gemini, on Google Vertex AI",
+        reasoning: { efforts: ["low", "medium", "high", "xhigh"], default: "medium" },
+      },
+    ],
+  },
+  {
     category: "Test",
     enabledByDefault: false,
     hidden: true,
@@ -728,37 +789,6 @@ export function isNoopProviderEnabled(env?: {
   NODE_ENV?: string;
 }): boolean {
   return env?.ENABLE_NOOP_PROVIDER === "true" || env?.NODE_ENV === "test";
-}
-
-/** Connected providers as a set or a plain list (a `GET /model-providers` result). */
-export type ConnectedProviders = ReadonlySet<ModelProviderId> | readonly ModelProviderId[];
-
-export function isProviderInConnected(
-  provider: ModelProviderId | undefined,
-  connected: ConnectedProviders
-): boolean {
-  if (!provider) return false;
-  return connected instanceof Set
-    ? connected.has(provider)
-    : (connected as readonly ModelProviderId[]).includes(provider);
-}
-
-/**
- * Drop models whose provider is not connected, then drop categories left empty.
- * A model option without a `provider` is resolved from its ID.
- */
-export function filterModelOptionsForProviders(
-  options: ModelCategory[],
-  connectedProviders: ConnectedProviders
-): ModelCategory[] {
-  return options
-    .map((category) => ({
-      ...category,
-      models: category.models.filter((model) =>
-        isProviderInConnected(model.provider ?? getModelProviderId(model.id), connectedProviders)
-      ),
-    }))
-    .filter((category) => category.models.length > 0);
 }
 
 /**

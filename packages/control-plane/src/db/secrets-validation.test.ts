@@ -55,6 +55,19 @@ describe("validateKey", () => {
   it("rejects reserved keys case-insensitively", () => {
     expect(() => validateKey("path")).toThrow(SecretsValidationError);
   });
+
+  it.each([
+    "ANTHROPIC_API_KEY",
+    "OPENAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "OPENCODE_API_KEY",
+    "ZHIPU_API_KEY",
+    "KIMI_API_KEY",
+    "XAI_API_KEY",
+    "NOOP_API_KEY",
+  ])("rejects the provider credential name %s and points to Model Providers", (name) => {
+    expect(() => validateKey(name.toLowerCase().toUpperCase())).toThrow(/Model Providers/);
+  });
 });
 
 describe("validateValue", () => {
@@ -76,6 +89,15 @@ describe("validateValue", () => {
 });
 
 describe("mergeSecretSources", () => {
+  it("drops provider credential names from every source", () => {
+    const merge = mergeSecretSources([
+      { label: "global", secrets: { ANTHROPIC_API_KEY: "g", KEEP: "1" } },
+      { label: "repo", secrets: { anthropic_api_key: "r" } },
+    ]);
+    expect(merge.merged).toEqual({ KEEP: "1" });
+    expect(merge.collisions).toEqual([]);
+  });
+
   // The old two-arg mergeSecrets(global, repo) is the two-source fold below.
   it("merges global and repo secrets", () => {
     const result = mergeSecretSources([
@@ -263,5 +285,20 @@ describe("SecretsCapExceededError", () => {
     expect(error.message).toContain("200 bytes");
     expect(error.message).toContain("150-byte limit");
     expect(error.message).toContain("acme/web (160 bytes, 3 keys)");
+  });
+});
+
+describe("validateKey: Google Vertex AI names", () => {
+  it.each([
+    "GOOGLE_VERTEX_CREDENTIALS_JSON",
+    "GOOGLE_VERTEX_PROJECT",
+    "google_vertex_location",
+    "GOOGLE_VERTEX_LABELS_JSON",
+  ])("reserves %s for the provider store", (key) => {
+    expect(() => validateKey(key)).toThrow(/model provider credential/);
+  });
+
+  it("leaves the path-valued ADC variable to the user and the runtime", () => {
+    expect(() => validateKey("GOOGLE_APPLICATION_CREDENTIALS")).not.toThrow();
   });
 });

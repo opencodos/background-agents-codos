@@ -3,16 +3,17 @@
 Open-Inspect exposes these models in the model picker and integration preferences. The default
 enabled set includes Anthropic and OpenAI models. xAI / SuperGrok, OpenCode Zen, OpenCode Go, Kimi
 Coding Plan, Z.AI Coding Plan, and DeepSeek models are available but must be enabled in **Settings >
-Models**. OpenAI and SuperGrok subscriptions are configured in **Settings > Provider Accounts**;
+Models**. OpenAI and SuperGrok subscriptions are configured in **Settings > Model Providers**;
 OpenCode Zen and OpenCode Go require `OPENCODE_API_KEY`; Kimi Coding Plan requires `KIMI_API_KEY`;
 Z.AI Coding Plan requires `ZHIPU_API_KEY`; DeepSeek requires `DEEPSEEK_API_KEY`.
 
 OpenAI, xAI and Anthropic session selectors offer provider policy, any active connected account, and
-API-key mode. Automation editors can resolve defaults on each run or pin an account/API-key choice.
-Unattended Slack, GitHub, Linear, and unpinned automation launches follow the provider's configured
-unattended mode. For Anthropic that policy reaches only Claude Agent sessions. GitHub and Linear
-launches run on the harness chosen in their integration settings, and Slack launches on the user's
-App Home harness or the Slack setting, OpenCode by default. An OpenCode launch uses the API key.
+a specific API key. Automation editors can resolve defaults on each run or pin an account or key.
+Slack, GitHub, Linear, and unpinned automation launches use the provider's default connection. For
+Anthropic a default account reaches only Claude Agent sessions; a default API key reaches every
+harness. GitHub and Linear launches run on the harness chosen in their integration settings, and
+Slack launches on the user's App Home harness or the Slack setting, OpenCode by default. An OpenCode
+launch uses the API key.
 
 ## Harnesses
 
@@ -214,3 +215,19 @@ DeepSeek models require `DEEPSEEK_API_KEY` as a global or repository secret.
 | -------------------------- | ------------------- | ------------ | ----------------- | -------------- |
 | `deepseek/deepseek-flash`  | DeepSeek V4.1 Flash | Fast model   | Not supported     | N/A            |
 | `deepseek/deepseek-v4-pro` | DeepSeek V4 Pro     | Most capable | Not supported     | N/A            |
+
+## Google Vertex AI
+
+Runs on OpenCode only. Opt-in group. Credential: a Google Vertex AI service account, or keyless
+access (application default credentials supplied by the sandbox), connected under Settings > Model
+Providers. Setup guide: <https://docs.backgroundagents.dev/models/google-vertex>.
+
+| Model ID                                  | Display name               | Description                                      | Reasoning efforts                   | Default effort |
+| ----------------------------------------- | -------------------------- | ------------------------------------------------ | ----------------------------------- | -------------- |
+| `google-vertex/claude-haiku-5-5@default`  | Claude Haiku 5.5 (Vertex)  | Fast and efficient, on Google Vertex AI          | none, low, medium, high, xhigh, max | high           |
+| `google-vertex/claude-sonnet-5-5@default` | Claude Sonnet 5.5 (Vertex) | Balanced and intelligent, on Google Vertex AI    | low, medium, high, xhigh, max       | high           |
+| `google-vertex/claude-opus-5-5@default`   | Claude Opus 5.5 (Vertex)   | Long-running agentic coding, on Google Vertex AI | low, medium, high, xhigh, max       | high           |
+| `google-vertex/claude-fable-5-2@default`  | Claude Fable 5.2 (Vertex)  | Most capable Claude, on Google Vertex AI         | low, medium, high, xhigh, max       | high           |
+| `google-vertex/gemini-4-carbon`           | Gemini 4 Carbon            | Most capable Gemini, on Google Vertex AI         | low, medium, high                   | high           |
+| `google-vertex/gemini-4-neon`             | Gemini 4 Neon              | Balanced Gemini, on Google Vertex AI             | low, medium, high, xhigh            | high           |
+| `google-vertex/gemini-4-hydrogen`         | Gemini 4 Hydrogen          | Cheapest Gemini, on Google Vertex AI             | low, medium, high, xhigh            | medium         |

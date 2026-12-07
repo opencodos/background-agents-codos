@@ -36,7 +36,7 @@ jobs:
     steps:
       - name: Checkout
         if: github.event_name == 'push'
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
 
@@ -126,13 +126,13 @@ jobs:
 
       - name: Checkout
         if: steps.check.outputs.has-secrets == 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.gate.outputs.sha }}
 
       - name: Setup Node.js
         if: steps.check.outputs.has-secrets == 'true'
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version-file: .nvmrc
           cache: "npm"
@@ -144,7 +144,7 @@ jobs:
       # Boat base pruning runs through uv after the control plane deploys.
       - name: Setup uv
         if: steps.check.outputs.has-secrets == 'true'
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@v7.6.0
 
       - name: Deploy Workers
         if: steps.check.outputs.has-secrets == 'true'
@@ -192,12 +192,6 @@ jobs:
           LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
           LINEAR_BOT_DEFAULT_MODEL: ${{ vars.LINEAR_BOT_DEFAULT_MODEL || secrets.LINEAR_BOT_DEFAULT_MODEL }}
           ENABLE_SERVICE_BINDINGS: ${{ vars.ENABLE_SERVICE_BINDINGS || secrets.ENABLE_SERVICE_BINDINGS }}
-          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
-          CLASSIFICATION_ANTHROPIC_API_KEY: ${{ secrets.CLASSIFICATION_ANTHROPIC_API_KEY }}
-          CLASSIFICATION_OPENAI_API_KEY: ${{ secrets.CLASSIFICATION_OPENAI_API_KEY }}
-          CLASSIFICATION_BEDROCK_API_KEY: ${{ secrets.CLASSIFICATION_BEDROCK_API_KEY }}
-          CLASSIFICATION_MODEL: ${{ vars.CLASSIFICATION_MODEL }}
-          CLASSIFICATION_REASONING_EFFORT: ${{ vars.CLASSIFICATION_REASONING_EFFORT }}
           TOKEN_ENCRYPTION_KEY: ${{ secrets.TOKEN_ENCRYPTION_KEY }}
           REPO_SECRETS_ENCRYPTION_KEY: ${{ secrets.REPO_SECRETS_ENCRYPTION_KEY }}
           NEXTAUTH_SECRET: ${{ secrets.NEXTAUTH_SECRET }}

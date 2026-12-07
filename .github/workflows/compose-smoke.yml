@@ -32,7 +32,7 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
           fetch-depth: 0
@@ -45,7 +45,9 @@ jobs:
         run: |
           # Protect inputs inside otherwise unrelated directories first.
           # npm ci installs all workspaces; the image copies sandbox JSON and
-          # migrations, and the driver/fake Modal live under test/smoke.
+          # migrations, and the driver/fake Modal live under test/smoke. The
+          # smoke's Owner login is seeded with the shared browser-session
+          # test support.
           required_inputs=(
             ':(glob)packages/*/package.json'
             ':(glob)packages/*/package-lock.json'
@@ -54,6 +56,7 @@ jobs:
             ':(glob)packages/sandbox-runtime/src/sandbox_runtime/*.json'
             terraform/d1/migrations
             packages/control-plane/test/smoke
+            packages/control-plane/test/support
           )
           # These are not built or executed by this smoke. Keep this list in
           # sync with Dockerfile COPYs, .dockerignore and compose-smoke.sh.
@@ -115,7 +118,7 @@ jobs:
 
       - name: Setup Node.js
         if: steps.changes.outputs.run == 'true'
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version-file: .nvmrc
           cache: "npm"
@@ -138,7 +141,7 @@ jobs:
 
       - name: Upload container logs
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: compose-smoke-logs
           path: smoke-logs/
