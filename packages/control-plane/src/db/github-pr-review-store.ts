@@ -43,6 +43,19 @@ const canCancelReview = `NOT EXISTS (
 export class GitHubPrReviewStore {
   constructor(private readonly db: SqlDatabase) {}
 
+  async hasCurrentTeamReview(repositoryId: number, pullNumber: number): Promise<boolean> {
+    const row = await this.db
+      .prepare(
+        `SELECT 1 FROM github_pr_review_sessions review
+         JOIN sessions s ON s.id = review.session_id
+         WHERE review.repository_id = ? AND review.pull_number = ?
+           AND review.superseded_by IS NULL AND s.owner_team_id IS NOT NULL`
+      )
+      .bind(repositoryId, pullNumber)
+      .first();
+    return row !== null;
+  }
+
   /**
    * Make `sessionId` its pull request's current review in one batch: displace
    * the current row, insert this one, and read back the displaced reviews still

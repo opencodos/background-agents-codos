@@ -27,6 +27,7 @@ import {
 import { resolveEnvironmentTarget, resolveSessionRepositories } from "../repos/resolve";
 import { resolveScmProviderFromEnv } from "../source-control";
 import { EnvironmentStore } from "../db/environments";
+import { GitHubPrReviewStore } from "../db/github-pr-review-store";
 import { IntegrationSettingsStore } from "../db/integration-settings";
 import { UserStore } from "../db/user-store";
 import { TeamMembershipStore } from "../db/team-memberships";
@@ -292,7 +293,12 @@ export async function handleCreateSession(
       repoOwner,
       repoName,
     });
-    if (linked?.team_id) return json({ error: "Not a team member", code: "not_member" }, 403);
+    if (
+      linked?.team_id ||
+      (await new GitHubPrReviewStore(ctx.db).hasCurrentTeamReview(repoId, review.data.pullNumber))
+    ) {
+      return json({ error: "Not a team member", code: "not_member" }, 403);
+    }
   }
   const resolution = review ? null : requireAdmittedCanonicalUserId(ctx, enforced);
   if (resolution instanceof Response) return resolution;
