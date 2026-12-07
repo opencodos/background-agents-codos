@@ -264,7 +264,7 @@ export class SessionMemorySelectionStore {
       this.db
         .prepare(
           `SELECT s.user_id, s.owner_team_id, s.harness, s.repo_owner, s.repo_name, s.environment_id,
-             s.parent_session_id,
+             s.parent_session_id, (s.spawn_source IS 'github-bot' AND s.github_review = 1) AS github_bot_review,
              CASE WHEN COALESCE(p.include_personal_memories, 1) = 1 AND owner.suspended_at IS NULL
                THEN m.personal_owner_user_id END AS personal_owner_user_id,
              m.personal_auto_save_eligible
@@ -283,6 +283,7 @@ export class SessionMemorySelectionStore {
     const session = sessions.results[0] as
       | {
           user_id: string | null;
+          github_bot_review: number;
           owner_team_id: string | null;
           harness: HarnessId | null;
           repo_owner: string | null;
@@ -301,6 +302,7 @@ export class SessionMemorySelectionStore {
     }[];
     return {
       id: sessionId,
+      isGitHubBotReview: session.github_bot_review === 1,
       principal: { userId: session.user_id, ownerTeamId: session.owner_team_id },
       sources: {
         personalOwnerUserId: session.personal_owner_user_id,

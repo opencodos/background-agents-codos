@@ -78,6 +78,7 @@ export interface SessionPrincipal {
  */
 export interface MemorySession {
   id: string;
+  isGitHubBotReview: boolean;
   /** Who shared-partition access is evaluated for (owning team, or the workspace owner). */
   principal: SessionPrincipal;
   /** Where this session draws memory from. */
