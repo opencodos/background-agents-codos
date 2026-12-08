@@ -28,9 +28,7 @@ import {
   runProviderAccountAction,
   setProviderAccountDefault,
   setProviderDefaultApiKey,
-  useLegacyProviderCredentials,
   useProviderAccounts,
-  type LegacyProviderKeyLocation,
 } from "@/hooks/use-provider-accounts";
 import {
   removeProviderApiKey,
@@ -39,12 +37,11 @@ import {
   verifyProviderApiKey,
 } from "@/hooks/use-model-providers";
 import { ProviderApiKeyDialog } from "@/components/settings/provider-api-key-dialog";
-import { ProviderConfigureDialog } from "@/components/settings/provider-configure-dialog";
 import {
-  capitalized,
-  KEYLESS_DEFAULT_ACCOUNT_NAME,
-  subscriptionLabel,
-} from "@/lib/credential-copy";
+  ProviderConfigureDialog,
+  type KeylessSubscriptionProviderId,
+} from "@/components/settings/provider-configure-dialog";
+import { capitalized, keylessAccountName, subscriptionLabel } from "@/lib/credential-copy";
 import {
   ProviderDeviceAuthorizationDialog,
   type ProviderDeviceAuthorizationTarget,
@@ -86,7 +83,11 @@ type Connection =
   | { kind: "device"; target: ProviderDeviceAuthorizationTarget }
   | { kind: "authorization-code"; target: ProviderAuthorizationCodeTarget }
   | { kind: "legacy-xai"; account: ModelProviderAccount }
-  | { kind: "configure"; provider: "google-vertex"; account: ModelProviderAccount | null };
+  | {
+      kind: "configure";
+      provider: KeylessSubscriptionProviderId;
+      account: ModelProviderAccount | null;
+    };
 
 type ConnectionStrategy = {
   add: () => Connection;
@@ -97,6 +98,10 @@ const CONNECTION_STRATEGIES: Record<SubscriptionProviderId, ConnectionStrategy> 
   "google-vertex": {
     add: () => ({ kind: "configure", provider: "google-vertex", account: null }),
     reconnect: (account) => ({ kind: "configure", provider: "google-vertex", account }),
+  },
+  "amazon-bedrock": {
+    add: () => ({ kind: "configure", provider: "amazon-bedrock", account: null }),
+    reconnect: (account) => ({ kind: "configure", provider: "amazon-bedrock", account }),
   },
   openai: {
     add: () => ({ kind: "device", target: { provider: "openai", operation: "create" } }),
@@ -174,14 +179,23 @@ function accountStatusLabel(status: ModelProviderAccount["status"]) {
 
 type DetailPart = { label: string; title?: string };
 
-/**
- * Identifying details from the account list. The API returns the creator only
- * as an opaque actor id, so "connected by" is not shown.
- */
+/** "Added by Ada · 12/7/2026"; the name is omitted when the creator is unknown. */
+function creatorLabel(verb: string, createdByName: string | null | undefined, createdAt: number) {
+  const date = new Date(createdAt).toLocaleDateString();
+  return createdByName ? `${verb} by ${createdByName} · ${date}` : `${verb} ${date}`;
+}
+
+/** Identifying details from the account list: provider-reported metadata, then who connected it. */
 function accountDetailParts(account: ModelProviderAccount): DetailPart[] {
   const parts: DetailPart[] = [];
+  const { email, organizationName, plan, displayName } = account.metadata ?? {};
+  for (const value of [email, organizationName, plan]) {
+    if (value) parts.push({ label: value });
+  }
+  // A provider name is only worth showing when there is no email to identify the account.
+  if (displayName && !email) parts.push({ label: displayName });
   parts.push({
-    label: `Connected ${new Date(account.createdAt).toLocaleDateString()}`,
+    label: creatorLabel("Connected", account.createdByName, account.createdAt),
     title: dateLabel(account.createdAt),
   });
   if (account.lastUsedAt) {
@@ -281,14 +295,6 @@ function InlineAccountName({
   );
 }
 
-function legacyKeyLocationLabel(location: LegacyProviderKeyLocation): string {
-  if (location.scope === "global") return `Global: ${location.key}`;
-  if (location.scope === "repository") {
-    return `Repository ${location.repository} (${location.scopeId}): ${location.key}`;
-  }
-  return `Environment ${location.scopeId}: ${location.key}`;
-}
-
 function connectionToastMessage(
   provider: SubscriptionProviderId,
   reconnectedExisting: boolean,
@@ -359,7 +365,6 @@ export function ProviderAccountsSettings() {
     error: statusesError,
     refresh: refreshStatuses,
   } = useModelProviders();
-  const legacyCredentials = useLegacyProviderCredentials();
   // `keyId` selects edit mode; without it the dialog adds a key.
   const [apiKeyDialog, setApiKeyDialog] = useState<{
     provider: ModelProviderId;
@@ -691,6 +696,11 @@ export function ProviderAccountsSettings() {
                   </span>
                 )}
               </div>
+              {key.createdAt !== undefined && (
+                <p className="mt-1 text-xs text-muted-foreground" title={dateLabel(key.createdAt)}>
+                  {creatorLabel("Added", key.createdByName, key.createdAt)}
+                </p>
+              )}
               <div className="mt-1 flex flex-wrap items-center gap-1.5">
                 <span className="rounded bg-success-muted px-1.5 py-0.5 text-xs text-success">
                   Ready
@@ -797,7 +807,7 @@ export function ProviderAccountsSettings() {
     const harnessLines = [
       status.subscription && {
         label: isKeylessSubscriptionProvider(status.id as SubscriptionProviderId)
-          ? KEYLESS_DEFAULT_ACCOUNT_NAME
+          ? keylessAccountName(status.id)
           : "Subscription",
         harnesses: getHarnessesForProviderAuth(status.id, "provider_account"),
       },
@@ -924,33 +934,6 @@ export function ProviderAccountsSettings() {
           credential values are write-only.
         </p>
       </div>
-
-      {legacyCredentials.error && (
-        <ErrorBanner role="alert">Failed to inspect legacy OAuth credentials.</ErrorBanner>
-      )}
-
-      {!legacyCredentials.loading &&
-        !legacyCredentials.error &&
-        legacyCredentials.legacyKeys.length > 0 && (
-          <div className="rounded-md border border-border-muted p-4">
-            <div>
-              <h3 className="text-sm font-medium text-foreground">Legacy OAuth credentials</h3>
-              <p className="text-xs text-muted-foreground">
-                Existing legacy-bound sessions may depend on these credentials. Provider-account
-                defaults affect only sessions created afterward.
-              </p>
-            </div>
-            <ul className="mt-3 space-y-1 text-xs text-destructive">
-              {legacyCredentials.legacyKeys.map((location) => (
-                <li
-                  key={`${location.scope}:${"scopeId" in location ? location.scopeId : ""}:${location.key}`}
-                >
-                  {legacyKeyLocationLabel(location)}
-                </li>
-              ))}
-            </ul>
-          </div>
-        )}
 
       {canMigrate && statuses.length > 0 && !statuses.some(isProviderConnected) && (
         <p

@@ -33,7 +33,6 @@ const archiveAccount = vi.fn();
 const startAuthorizationCode = vi.fn();
 const completeAuthorizationCode = vi.fn();
 const cancelAuthorizationCode = vi.fn();
-let legacyCredentialsResult: Record<string, unknown>;
 const providers = [
   { provider: "openai" as const, displayName: "OpenAI", subscriptionName: "ChatGPT" },
   { provider: "xai" as const, displayName: "xAI", subscriptionName: "SuperGrok" },
@@ -116,7 +115,6 @@ vi.mock("@/hooks/use-provider-accounts", () => ({
     error: undefined,
     refresh,
   }),
-  useLegacyProviderCredentials: () => legacyCredentialsResult,
   runProviderAccountAction: (...args: unknown[]) => runAction(...args),
   archiveProviderAccount: (...args: unknown[]) => archiveAccount(...args),
   connectProviderAccount: (...args: unknown[]) => connectAccount(...args),
@@ -203,10 +201,6 @@ describe("ProviderAccountsSettings", () => {
       configurable: true,
       value: { writeText: vi.fn().mockResolvedValue(undefined) },
     });
-    legacyCredentialsResult = {
-      loading: false,
-      legacyKeys: [],
-    };
   });
 
   describe("migration hint", () => {
@@ -667,6 +661,56 @@ describe("ProviderAccountsSettings", () => {
     expect(screen.getByText(/verified/)).toBeInTheDocument();
   });
 
+  it("shows provider metadata and who connected the account", () => {
+    accountsResult = [
+      {
+        ...account,
+        createdAt: Date.UTC(2026, 11, 7, 12),
+        createdByName: "Ada Lovelace",
+        metadata: { email: "ada@example.com", organizationName: "Analytical", plan: "plus" },
+      },
+    ];
+    render(<ProviderAccountsSettings />);
+
+    expect(screen.getByText("ada@example.com")).toBeInTheDocument();
+    expect(screen.getByText("Analytical")).toBeInTheDocument();
+    expect(screen.getByText("plus")).toBeInTheDocument();
+    expect(screen.getByText(/^Connected by Ada Lovelace · /)).toBeInTheDocument();
+  });
+
+  it("shows who added an API key and when", () => {
+    modelProvidersResult = modelProvidersResult.map((status) =>
+      status.id === "openai"
+        ? {
+            ...status,
+            apiKey: {
+              configured: true,
+              keys: [
+                storedKey(KEY_A, {
+                  createdByName: "Ada Lovelace",
+                  createdAt: Date.UTC(2026, 11, 7),
+                }),
+              ],
+            },
+          }
+        : status
+    );
+    render(<ProviderAccountsSettings />);
+
+    expect(screen.getByText(/^Added by Ada Lovelace · /)).toBeInTheDocument();
+  });
+
+  it("shows the provider display name only when there is no email", () => {
+    accountsResult = [{ ...account, metadata: { email: "a@example.com", displayName: "Ada" } }];
+    render(<ProviderAccountsSettings />);
+    expect(screen.queryByText("Ada")).not.toBeInTheDocument();
+    cleanup();
+
+    accountsResult = [{ ...account, metadata: { displayName: "Ada" } }];
+    render(<ProviderAccountsSettings />);
+    expect(screen.getByText("Ada")).toBeInTheDocument();
+  });
+
   it("renames an account inline: Enter saves, Escape cancels", async () => {
     render(<ProviderAccountsSettings />);
 
@@ -934,45 +978,6 @@ describe("ProviderAccountsSettings", () => {
     await waitFor(() => {
       expect(runAction).toHaveBeenCalledWith(account.id, "disable");
     });
-  });
-
-  it("renders exact legacy key locations returned by the backend", () => {
-    legacyCredentialsResult = {
-      loading: false,
-      legacyKeys: [
-        { scope: "global", key: "OPENAI_OAUTH_REFRESH_TOKEN" },
-        {
-          scope: "repository",
-          scopeId: "7",
-          repository: "acme/repo",
-          key: "XAI_OAUTH_ACCESS_TOKEN",
-        },
-        { scope: "environment", scopeId: "env-1", key: "XAI_OAUTH_REFRESH_TOKEN" },
-      ],
-      refresh: vi.fn(),
-    };
-
-    render(<ProviderAccountsSettings />);
-
-    expect(screen.getByText("Global: OPENAI_OAUTH_REFRESH_TOKEN")).toBeInTheDocument();
-    expect(
-      screen.getByText("Repository acme/repo (7): XAI_OAUTH_ACCESS_TOKEN")
-    ).toBeInTheDocument();
-    expect(screen.getByText("Environment env-1: XAI_OAUTH_REFRESH_TOKEN")).toBeInTheDocument();
-  });
-
-  it("reports when legacy credential inventory cannot be loaded", () => {
-    legacyCredentialsResult = {
-      loading: false,
-      legacyKeys: [],
-      error: new Error("inventory unavailable"),
-    };
-
-    render(<ProviderAccountsSettings />);
-
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Failed to inspect legacy OAuth credentials."
-    );
   });
 
   describe("provider cards", () => {
@@ -1296,6 +1301,73 @@ describe("ProviderAccountsSettings", () => {
       expect(reconnectAccount).toHaveBeenCalledWith(vertexAccount.id, {
         provider: "google-vertex",
         fields: { project: "other", location: "us-east5", labels: { team: "core" } },
+      });
+    });
+  });
+
+  describe("Amazon Bedrock", () => {
+    const bedrockAccount = {
+      ...account,
+      id: "e".repeat(32),
+      provider: "amazon-bedrock" as const,
+      displayName: "AWS default credentials",
+      externalAccountId: null,
+      config: { region: "eu-west-1" },
+    };
+
+    function withBedrock(connected: boolean) {
+      providers.push({
+        provider: "amazon-bedrock" as never,
+        displayName: "Amazon Bedrock",
+        subscriptionName: "AWS default credentials",
+      });
+      modelProvidersResult = [
+        ...modelProvidersResult,
+        {
+          id: "amazon-bedrock",
+          subscription: { connected, accounts: connected ? 1 : 0 },
+          apiKey: { configured: false },
+        },
+      ];
+      accountsResult = connected ? [account, bedrockAccount] : [account];
+    }
+    afterEach(() => {
+      const index = providers.findIndex((item) => item.provider === ("amazon-bedrock" as never));
+      if (index >= 0) providers.splice(index, 1);
+    });
+
+    it("offers an API key and the keyless option", () => {
+      withBedrock(false);
+      render(<ProviderAccountsSettings />);
+
+      const card = within(screen.getByRole("region", { name: "Amazon Bedrock" }));
+      expect(card.getByRole("button", { name: "Add Amazon Bedrock API key" })).toBeInTheDocument();
+      expect(card.getByRole("button", { name: "Use AWS default credentials" })).toBeInTheDocument();
+    });
+
+    it("shows a connected keyless account without warnings and edits its region", async () => {
+      withBedrock(true);
+      render(<ProviderAccountsSettings />);
+
+      const card = within(screen.getByRole("region", { name: "Amazon Bedrock" }));
+      expect(card.getByText("AWS default credentials")).toBeInTheDocument();
+      expect(card.queryByText(/cannot be verified|not verifiable|managed outside/i)).toBeNull();
+      expect(card.queryByRole("alert")).toBeNull();
+
+      fireEvent.pointerDown(
+        screen.getByRole("button", { name: "More actions for AWS default credentials" }),
+        { button: 0, ctrlKey: false }
+      );
+      expect(screen.queryByRole("menuitem", { name: "Verify" })).toBeNull();
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+      const dialog = within(await screen.findByRole("dialog"));
+      expect(dialog.getByRole("combobox", { name: "AWS region" })).toHaveTextContent("eu-west-1");
+      fireEvent.click(dialog.getByRole("button", { name: "Save changes" }));
+
+      await waitFor(() => expect(reconnectAccount).toHaveBeenCalled());
+      expect(reconnectAccount).toHaveBeenCalledWith(bedrockAccount.id, {
+        provider: "amazon-bedrock",
+        fields: { region: "eu-west-1" },
       });
     });
   });

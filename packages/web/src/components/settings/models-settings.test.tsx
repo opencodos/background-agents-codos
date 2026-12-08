@@ -120,6 +120,11 @@ describe("ModelsSettings", () => {
   });
 
   it("toggles a Vertex model whose id contains @ and saves it unchanged", async () => {
+    // Derived from the catalog so the test does not pin to a specific model.
+    const group = MODEL_OPTIONS.find((g) =>
+      g.models.some((m) => m.id.startsWith("google-vertex/"))
+    )!;
+    const model = group.models.find((m) => m.id.includes("@"))!;
     const fetchMock = createSaveMock(["openai/gpt-5.4"]);
     vi.stubGlobal("fetch", fetchMock);
     const user = userEvent.setup();
@@ -128,14 +133,33 @@ describe("ModelsSettings", () => {
       apiKey("google-vertex"),
     ]);
 
-    await user.click(getModelSwitch(/Claude Sonnet 5.5 \(Vertex\)/));
+    // Display names can repeat across providers, so address the switch by its model id.
+    await user.click(document.getElementById(`model-toggle-${model.id}`)!);
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
-      changes: [{ modelId: "google-vertex/claude-sonnet-5-5@default", enabled: true }],
+      changes: [{ modelId: model.id, enabled: true }],
     });
-    expect(JSON.parse(screen.getByTestId("cached-models").textContent!)).toContain(
-      "google-vertex/claude-sonnet-5-5@default"
-    );
+    expect(JSON.parse(screen.getByTestId("cached-models").textContent!)).toContain(model.id);
+  });
+
+  it("toggles a Bedrock model whose id contains : and saves it unchanged", async () => {
+    const id = "amazon-bedrock/global.amazon.nova-2-lite-v1:0";
+    const fetchMock = createSaveMock(["openai/gpt-5.4"]);
+    vi.stubGlobal("fetch", fetchMock);
+    const user = userEvent.setup();
+    renderSettings(["openai/gpt-5.4"], <ModelsSettings />, [
+      apiKey("openai"),
+      apiKey("amazon-bedrock"),
+    ]);
+
+    const toggle = getModelSwitch(/Nova 2 Lite/);
+    expect(toggle).toHaveAttribute("id", `model-toggle-${id}`);
+    await user.click(toggle);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body as string)).toEqual({
+      changes: [{ modelId: id, enabled: true }],
+    });
+    expect(JSON.parse(screen.getByTestId("cached-models").textContent!)).toContain(id);
   });
 
   it("automatically saves category actions", async () => {

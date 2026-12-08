@@ -2,6 +2,27 @@
 
 New features, integrations, and notable improvements to Open-Inspect — newest first.
 
+## December 7, 2026
+
+**Clearer provider connections.** Connections show which account they are and who connected them,
+and the legacy scoped OAuth refresh is removed.
+
+**Upgrade note (provider cleanup).** `OPENAI_OAUTH_*` and `XAI_OAUTH_*` secrets are no longer read;
+after upgrading, run the secret migration in Settings > Migrations and reconnect accounts that used
+scoped secrets.
+
+**Amazon Bedrock model provider.** Run Amazon Ergo and Nova models on OpenCode with a Bedrock API
+key or the sandbox's AWS default credentials.
+
+**Upgrade note (Amazon Bedrock).** `AWS_BEARER_TOKEN_BEDROCK` and `AWS_BEDROCK_REGION` are now
+reserved, and scoped secrets with these names stop applying.
+
+**Sync model catalog (3 removals, 6 additions).** Adds new OpenCode models and new Google Vertex AI
+models; retired models map to their replacements.
+
+**Start a GitHub review from a comment.** Comment `/oi-review` on a pull request to ask the bot for
+a fresh review. See [GitHub integration](docs/integrations/GITHUB.md#supported-workflows).
+
 ## December 5, 2026
 
 **Google Vertex AI model provider.** Run Claude and Gemini models on OpenCode from your own Google

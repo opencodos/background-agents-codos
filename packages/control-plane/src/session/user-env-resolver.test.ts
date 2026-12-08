@@ -45,7 +45,7 @@ import { encryptToken, generateEncryptionKey } from "../auth/crypto";
 import type { Logger } from "../logger";
 import type { SqlDatabase, SqlResult, SqlStatement } from "../db/sql-database";
 import type { SqlResult as StorageSqlResult, SqlStorage } from "./sql-storage";
-import type { SessionProviderAuthMode } from "@open-inspect/shared/types/provider-accounts";
+import type { ProviderAuthMode } from "@open-inspect/shared/types/provider-accounts";
 import type { SessionRepositoryRow, SessionRow } from "./types";
 
 const ENCRYPTION_KEY = generateEncryptionKey();
@@ -195,18 +195,21 @@ async function secretRows(secrets: Record<string, string>): Promise<D1Row[]> {
 }
 
 function providerAuthRows(modes: {
-  openai: SessionProviderAuthMode;
-  xai: SessionProviderAuthMode;
-  anthropic?: SessionProviderAuthMode;
-  "google-vertex"?: SessionProviderAuthMode;
+  openai: ProviderAuthMode;
+  xai: ProviderAuthMode;
+  anthropic?: ProviderAuthMode;
+  "google-vertex"?: ProviderAuthMode;
+  "amazon-bedrock"?: ProviderAuthMode;
 }): D1Row[] {
-  return (["openai", "xai", "anthropic", "google-vertex"] as const).map((provider) => ({
-    provider,
-    auth_mode: modes[provider] ?? "api_key",
-    provider_account_id: modes[provider] === "provider_account" ? "1".repeat(32) : null,
-    selection_source: "explicit",
-    inherited_from_session_id: null,
-  }));
+  return (["openai", "xai", "anthropic", "google-vertex", "amazon-bedrock"] as const).map(
+    (provider) => ({
+      provider,
+      auth_mode: modes[provider] ?? "api_key",
+      provider_account_id: modes[provider] === "provider_account" ? "1".repeat(32) : null,
+      selection_source: "explicit",
+      inherited_from_session_id: null,
+    })
+  );
 }
 
 const API_KEY_MODES = { openai: "api_key", xai: "api_key", anthropic: "api_key" } as const;
@@ -467,7 +470,7 @@ describe("UserEnvResolver", () => {
     it("loads team secrets from current D1 ownership without advertising team-only OAuth", async () => {
       const h = makeHarness();
       h.db.sessionIndexRow!.owner_team_id = "team_a";
-      h.db.providerAuthRows = providerAuthRows({ ...API_KEY_MODES, xai: "legacy_scoped_oauth" });
+      h.db.providerAuthRows = providerAuthRows(API_KEY_MODES);
       h.db.globalSecretRows = await secretRows({ SHARED: "global" });
       h.db.teamSecretRowsById.set(
         "team_a",
@@ -490,10 +493,7 @@ describe("UserEnvResolver", () => {
       async (provider, environmentId) => {
         const h = makeHarness({ session: sessionRow({ environment_id: environmentId }) });
         h.db.sessionIndexRow!.owner_team_id = "team_a";
-        h.db.providerAuthRows = providerAuthRows({
-          ...API_KEY_MODES,
-          [provider]: "legacy_scoped_oauth",
-        });
+        h.db.providerAuthRows = providerAuthRows(API_KEY_MODES);
         const prefix = provider.toUpperCase();
         storeProviderKey(provider, `${prefix}_API_KEY`, "team-api-key");
         h.db.teamSecretRowsById.set(
@@ -510,24 +510,6 @@ describe("UserEnvResolver", () => {
         expect(await h.resolver.getProviderAuthenticationError(`${provider}/model`)).toContain(
           "authentication"
         );
-      }
-    );
-
-    it.each([null, "env-1"])(
-      "still advertises readable global OAuth for target %s",
-      async (environmentId) => {
-        const h = makeHarness({ session: sessionRow({ environment_id: environmentId }) });
-        h.db.sessionIndexRow!.owner_team_id = "team_a";
-        h.db.providerAuthRows = providerAuthRows({ ...API_KEY_MODES, xai: "legacy_scoped_oauth" });
-        h.db.globalSecretRows = await secretRows({
-          XAI_OAUTH_REFRESH_TOKEN: "readable-global-token",
-        });
-        storeProviderKey("xai", "XAI_API_KEY", "stored-key");
-        h.db.teamSecretRowsById.set(
-          "team_a",
-          await secretRows({ XAI_OAUTH_REFRESH_TOKEN: "unreadable-team-token" })
-        );
-        expect(await h.resolver.getUserEnvVars()).toEqual({ XAI_OAUTH_MANAGED: "1" });
       }
     );
 
@@ -554,25 +536,20 @@ describe("UserEnvResolver", () => {
         memberRows: [memberRow(0, "acme", "web", 90101), memberRow(1, "acme", "backend", 90102)],
         encryptionKey: ENCRYPTION_KEY,
       });
-      h.db.providerAuthRows = providerAuthRows({
-        openai: "api_key",
-        xai: "legacy_scoped_oauth",
-        anthropic: "api_key",
-      });
+      h.db.providerAuthRows = providerAuthRows(API_KEY_MODES);
       h.db.globalSecretRows = await secretRows({ SHARED: "global", ONLY_GLOBAL: "g" });
       h.db.repoSecretRowsByRepoId.set(90101, await secretRows(primarySecrets));
       h.db.repoSecretRowsByRepoId.set(90102, await secretRows(secondarySecrets));
       return h;
     }
 
-    it("folds members with the primary winning, and excludes secondary repos from the managed broker env", async () => {
+    it("folds members with the primary winning", async () => {
       const h = await foldHarness(
         { SHARED: "backend", ONLY_BACKEND: "b", XAI_OAUTH_REFRESH_TOKEN: "legacy-xai" },
         { SHARED: "web", ONLY_WEB: "w" }
       );
 
-      // The secondary's legacy OAuth token is stripped from the exposed env and,
-      // because only global + primary feed broker secrets, does NOT mark xai managed.
+      // The secondary's legacy OAuth token is stripped from the exposed env.
       await expect(h.resolver.getUserEnvVars()).resolves.toEqual({
         SHARED: "web",
         ONLY_GLOBAL: "g",
@@ -581,7 +558,7 @@ describe("UserEnvResolver", () => {
       });
     });
 
-    it("marks a provider managed when the legacy token comes from the primary repo", async () => {
+    it("does not mark a provider managed from a legacy token in the primary repo", async () => {
       const h = await foldHarness(
         { SHARED: "backend", ONLY_BACKEND: "b" },
         { SHARED: "web", ONLY_WEB: "w", XAI_OAUTH_REFRESH_TOKEN: "legacy-xai" }
@@ -592,7 +569,6 @@ describe("UserEnvResolver", () => {
         ONLY_GLOBAL: "g",
         ONLY_WEB: "w",
         ONLY_BACKEND: "b",
-        XAI_OAUTH_MANAGED: "1",
       });
     });
 
@@ -608,23 +584,17 @@ describe("UserEnvResolver", () => {
         session: sessionRow({ environment_id: "env-1" }),
         encryptionKey: ENCRYPTION_KEY,
       });
-      h.db.providerAuthRows = providerAuthRows({
-        openai: "api_key",
-        xai: "legacy_scoped_oauth",
-        anthropic: "api_key",
-      });
+      h.db.providerAuthRows = providerAuthRows(API_KEY_MODES);
       h.db.globalSecretRows = await secretRows({ SHARED: "global", ONLY_GLOBAL: "g" });
       h.db.environmentSecretRowsById.set(
         "env-1",
         await secretRows({ SHARED: "env", FROM_ENV: "e", XAI_OAUTH_REFRESH_TOKEN: "legacy-xai" })
       );
 
-      // Environment sources also feed the broker env, so the legacy token marks xai managed.
       await expect(h.resolver.getUserEnvVars()).resolves.toEqual({
         SHARED: "env",
         ONLY_GLOBAL: "g",
         FROM_ENV: "e",
-        XAI_OAUTH_MANAGED: "1",
       });
       expect(h.db.queries.some((query) => query.includes("repo_secrets"))).toBe(false);
     });
@@ -810,7 +780,7 @@ describe("UserEnvResolver", () => {
     const VERTEX_ACCOUNT_ID = "1".repeat(32);
     const VERTEX_MODEL = "google-vertex/gemini-4-hydrogen";
 
-    function vertexModes(mode: SessionProviderAuthMode) {
+    function vertexModes(mode: ProviderAuthMode) {
       return { ...API_KEY_MODES, "google-vertex": mode } as const;
     }
 
@@ -966,6 +936,135 @@ describe("UserEnvResolver", () => {
       h.db.accountRow = accountRow("disabled", { provider: "google-vertex" });
       expect(await h.resolver.getProviderAuthenticationError(VERTEX_MODEL)).toContain(
         "Google Vertex AI keyless access"
+      );
+    });
+  });
+  describe("amazon-bedrock credentials", () => {
+    const BEDROCK_ACCOUNT_ID = "1".repeat(32);
+    const BEDROCK_MODEL = "amazon-bedrock/global.amazon.nova-2-lite-v1:0";
+
+    function bedrockModes(mode: ProviderAuthMode) {
+      return { ...API_KEY_MODES, "amazon-bedrock": mode } as const;
+    }
+
+    function storeKey(fields: Record<string, string> = {}) {
+      storedProviderKeys.set("amazon-bedrock", {
+        fields: { apiKey: "ABSKsecret", region: "eu-west-1", ...fields },
+      });
+    }
+
+    function storeKeylessAccount(fields: Record<string, unknown>) {
+      storedAccountCredentials.set(BEDROCK_ACCOUNT_ID, {
+        payload: { kind: "aws_default_credentials", fields },
+        credentialSchemaVersion: 1,
+      });
+    }
+
+    it("api key: injects the bearer key and the app-owned region, no generic AWS names", async () => {
+      const h = makeHarness();
+      h.db.providerAuthRows = providerAuthRows(bedrockModes("api_key"));
+      storeKey();
+
+      const env = await h.resolver.getUserEnvVars();
+      expect(env).toEqual({
+        AWS_BEARER_TOKEN_BEDROCK: "ABSKsecret",
+        AWS_BEDROCK_REGION: "eu-west-1",
+      });
+      expect(await h.resolver.getProviderAuthenticationError(BEDROCK_MODEL)).toBeNull();
+    });
+
+    it("api key: defaults the region, and resolves the default key with no snapshot row", async () => {
+      const h = makeHarness();
+      h.db.providerAuthRows = providerAuthRows(API_KEY_MODES).filter(
+        (row) => row.provider !== "amazon-bedrock"
+      );
+      storedProviderKeys.set("amazon-bedrock", { fields: { apiKey: "ABSKsecret" } });
+
+      await expect(h.resolver.getUserEnvVars()).resolves.toEqual({
+        AWS_BEARER_TOKEN_BEDROCK: "ABSKsecret",
+        AWS_BEDROCK_REGION: "us-east-1",
+      });
+    });
+
+    it("never lets scoped secrets define the Bedrock names, but keeps generic AWS names", async () => {
+      const h = makeHarness();
+      h.db.providerAuthRows = providerAuthRows(bedrockModes("api_key"));
+      h.db.globalSecretRows = await secretRows({
+        AWS_BEARER_TOKEN_BEDROCK: "scoped",
+        AWS_BEDROCK_REGION: "scoped",
+        AWS_BEDROCK_DEFAULT_CREDENTIALS_MANAGED: "1",
+        AWS_REGION: "mine",
+        AWS_ACCESS_KEY_ID: "mine",
+      });
+
+      await expect(h.resolver.getUserEnvVars()).resolves.toEqual({
+        AWS_REGION: "mine",
+        AWS_ACCESS_KEY_ID: "mine",
+      });
+    });
+
+    it("reports an auth error for a Bedrock model without a key", async () => {
+      const h = makeHarness();
+      h.db.providerAuthRows = providerAuthRows(bedrockModes("api_key"));
+      expect(await h.resolver.getProviderAuthenticationError(BEDROCK_MODEL)).toContain(
+        "Amazon Bedrock"
+      );
+    });
+
+    it("keyless: injects only the region plus the managed marker, never a key", async () => {
+      const h = makeHarness();
+      h.db.providerAuthRows = providerAuthRows(bedrockModes("provider_account"));
+      h.db.accountRow = accountRow("active", { provider: "amazon-bedrock" });
+      storeKeylessAccount({ region: "us-west-2" });
+      storeKey();
+
+      const env = await h.resolver.getUserEnvVars();
+      expect(env).toEqual({
+        AWS_BEDROCK_REGION: "us-west-2",
+        AWS_BEDROCK_DEFAULT_CREDENTIALS_MANAGED: "1",
+      });
+      expect(env).not.toHaveProperty("AWS_BEARER_TOKEN_BEDROCK");
+      expect(
+        Object.keys(env ?? {}).filter((name) =>
+          /^AWS_(ACCESS|SECRET|SESSION|PROFILE|ROLE|WEB|REGION)/.test(name)
+        )
+      ).toEqual([]);
+      expect(await h.resolver.getProviderAuthenticationError(BEDROCK_MODEL)).toBeNull();
+    });
+
+    it("keyless: a stored configuration without a region is unreadable", async () => {
+      const h = makeHarness();
+      h.db.providerAuthRows = providerAuthRows(bedrockModes("provider_account"));
+      h.db.accountRow = accountRow("active", { provider: "amazon-bedrock" });
+      storeKeylessAccount({});
+
+      await expect(h.resolver.getUserEnvVars()).resolves.toBeUndefined();
+    });
+
+    it("a session pinned to the key ignores a configured keyless account", async () => {
+      const h = makeHarness();
+      h.db.providerAuthRows = providerAuthRows(bedrockModes("api_key"));
+      storeKeylessAccount({ region: "us-west-2" });
+      storeKey();
+
+      const env = await h.resolver.getUserEnvVars();
+      expect(env?.AWS_BEDROCK_REGION).toBe("eu-west-1");
+      expect(env?.AWS_BEARER_TOKEN_BEDROCK).toBe("ABSKsecret");
+      expect(env).not.toHaveProperty("AWS_BEDROCK_DEFAULT_CREDENTIALS_MANAGED");
+    });
+
+    it("keyless: an unreadable configuration leaves the provider unauthenticated", async () => {
+      const h = makeHarness();
+      h.db.providerAuthRows = providerAuthRows(bedrockModes("provider_account"));
+      h.db.accountRow = accountRow("active", { provider: "amazon-bedrock" });
+      storedAccountCredentials.set(BEDROCK_ACCOUNT_ID, {
+        payload: { kind: "nonsense" },
+        credentialSchemaVersion: 1,
+      });
+
+      await expect(h.resolver.getUserEnvVars()).resolves.toBeUndefined();
+      expect(await h.resolver.getProviderAuthenticationError(BEDROCK_MODEL)).toContain(
+        "Amazon Bedrock"
       );
     });
   });

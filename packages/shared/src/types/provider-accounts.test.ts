@@ -27,7 +27,13 @@ const TRANSACTION_ID = "01".repeat(32);
 
 describe("subscription provider registry", () => {
   it("exposes stable provider IDs and display metadata", () => {
-    expect(SUBSCRIPTION_PROVIDER_IDS).toEqual(["openai", "xai", "anthropic", "google-vertex"]);
+    expect(SUBSCRIPTION_PROVIDER_IDS).toEqual([
+      "openai",
+      "xai",
+      "anthropic",
+      "google-vertex",
+      "amazon-bedrock",
+    ]);
     expect(SUBSCRIPTION_PROVIDER_DISPLAY_METADATA).toEqual({
       openai: { displayName: "OpenAI", subscriptionName: "ChatGPT" },
       xai: { displayName: "xAI", subscriptionName: "SuperGrok" },
@@ -35,6 +41,10 @@ describe("subscription provider registry", () => {
       "google-vertex": {
         displayName: "Google Vertex AI",
         subscriptionName: "Google Vertex AI keyless access",
+      },
+      "amazon-bedrock": {
+        displayName: "Amazon Bedrock",
+        subscriptionName: "AWS default credentials",
       },
     });
   });
@@ -280,6 +290,12 @@ describe("provider account response schemas", () => {
             providerAccountId: ACCOUNT_ID,
             selectionSource: "explicit",
           },
+        ],
+      }).success
+    ).toBe(true);
+    expect(
+      sessionModelProviderAuthResponseSchema.safeParse({
+        providerAuth: [
           {
             provider: "xai",
             authMode: "legacy_scoped_oauth",
@@ -287,7 +303,7 @@ describe("provider account response schemas", () => {
           },
         ],
       }).success
-    ).toBe(true);
+    ).toBe(false);
   });
 
   it("centralizes the legacy reconnect capability", () => {
