@@ -234,11 +234,11 @@ Create an R2 API Token:
 ### Slack and Linear Classification
 
 The Slack and Linear bots use a model to pick the repository for a message or issue. It needs no
-deploy setting. After deploying, connect an Anthropic or OpenAI **API key**, or a Google Vertex AI
-service account, under **Settings > Model Providers** (a subscription does not count), then pick a
-**Classification model** in **Settings > Integrations > Slack** and **Linear**. Until a model is
-picked, the bots ask the user for the repository and post a notice for an admin. Classification
-through Amazon Bedrock is not available yet.
+deploy setting. After deploying, connect an Anthropic or OpenAI **API key**, a Google Vertex AI
+service account, or an Amazon Bedrock API key, under **Settings > Model Providers** (a subscription
+does not count), then pick a **Classification model** in **Settings > Integrations > Slack** and
+**Linear**. Until a model is picked, the bots ask the user for the repository and post a notice for
+an admin.
 
 > **Want to use your OpenAI ChatGPT subscription?** See [Using OpenAI Models](OPENAI_MODELS.md) for
 > setup instructions (can be configured after deployment).
@@ -1619,11 +1619,13 @@ Variables that moved to the deploy only produce "undeclared variable" warnings i
 ### Configure Model Providers
 
 Open **Settings > Model Providers** to connect providers by API key or subscription, and to verify
-them. Setting a provider default changes only sessions created afterward; existing sessions remain
-pinned to legacy scoped OAuth, a specific account, or API-key mode. Legacy credentials may coexist
-during rollout, and the settings page lists their locations. Remove them only after dependent
-legacy-bound sessions are no longer needed. Rebuild all sandbox runtime images, templates, and
-provider snapshots so new sessions use the generic broker.
+them. Sessions pin the account or key they chose, and a subscription account chosen as the default
+stays pinned to it. Sessions resolved to the default API key without a pinned key follow the current
+default API key when their sandbox starts, so changing that default moves them too. Legacy
+`OPENAI_OAUTH_*`/`XAI_OAUTH_*` secrets are no longer read; after deploying, run the Settings >
+Migrations secret migration to move global ones into Model Providers, and reconnect accounts that
+used repository- or environment-scoped secrets there. Rebuild all sandbox runtime images, templates,
+and provider snapshots so new sessions use the generic broker.
 
 ---
 

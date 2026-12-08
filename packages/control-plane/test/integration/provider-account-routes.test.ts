@@ -3,7 +3,6 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { cleanD1TablesWithoutProviders } from "./cleanup";
 import { initNamedSession, seedSandboxAuth, serviceFetch } from "./helpers";
 import { ProviderCredentialStore } from "../../src/db/provider-account-credentials";
-import { GlobalSecretsStore } from "../../src/db/global-secrets";
 
 const OPENAI_ACCOUNT_ID = "11111111111111111111111111111111";
 
@@ -299,44 +298,6 @@ describe("provider account management routes", () => {
     expect(response.status).toBe(409);
     expectPrivateNoStore(response);
   });
-
-  it("inventories legacy keys in every scope without exposing ciphertext", async () => {
-    const now = Date.now();
-    await env.DB.batch([
-      env.DB.prepare(
-        "INSERT INTO global_secrets (key, encrypted_value, created_at, updated_at) VALUES ('OPENAI_OAUTH_REFRESH_TOKEN', 'ciphertext', ?, ?)"
-      ).bind(now, now),
-      env.DB.prepare(
-        `INSERT INTO repo_secrets
-         (repo_id, repo_owner, repo_name, key, encrypted_value, created_at, updated_at)
-         VALUES (7, 'acme/platform', 'repo', 'XAI_OAUTH_ACCESS_TOKEN', 'ciphertext', ?, ?)`
-      ).bind(now, now),
-      env.DB.prepare(
-        `INSERT INTO environments (id, name, created_at, updated_at)
-         VALUES ('env-1', 'Environment', ?, ?)`
-      ).bind(now, now),
-      env.DB.prepare(
-        `INSERT INTO environment_secrets
-         (environment_id, key, encrypted_value, created_at, updated_at)
-         VALUES ('env-1', 'XAI_OAUTH_REFRESH_TOKEN', 'ciphertext', ?, ?)`
-      ).bind(now, now),
-    ]);
-
-    const read = await managementFetch("/model-provider-accounts/legacy-credentials");
-    expect(read.status).toBe(200);
-    const readBody = await read.json<{ legacyKeys: unknown[] }>();
-    expect(readBody.legacyKeys).toEqual([
-      { scope: "environment", scopeId: "env-1", key: "XAI_OAUTH_REFRESH_TOKEN" },
-      { scope: "global", key: "OPENAI_OAUTH_REFRESH_TOKEN" },
-      {
-        scope: "repository",
-        scopeId: "7",
-        repository: "acme/platform/repo",
-        key: "XAI_OAUTH_ACCESS_TOKEN",
-      },
-    ]);
-    expect(JSON.stringify(readBody)).not.toContain("ciphertext");
-  });
 });
 
 describe("provider account sandbox broker route", () => {
@@ -367,7 +328,8 @@ describe("provider account sandbox broker route", () => {
       method: "POST",
       headers: { Authorization: `Bearer ${sandboxToken}` },
     });
-    expect(absentBinding.status).toBe(404);
+    // No row is the default API key: nothing to broker.
+    expect(absentBinding.status).toBe(409);
     expect(absentBinding.headers.get("Cache-Control")).toBe("no-store");
 
     const unsupportedProvider = await SELF.fetch(
@@ -379,32 +341,6 @@ describe("provider account sandbox broker route", () => {
     );
     expect(unsupportedProvider.status).toBe(400);
     expect(unsupportedProvider.headers.get("Cache-Control")).toBe("no-store");
-  });
-
-  it("adapts legacy scoped OAuth to the generic provider access contract", async () => {
-    const sessionName = `provider-broker-legacy-${Date.now()}`;
-    await new GlobalSecretsStore(env.DB, env.REPO_SECRETS_ENCRYPTION_KEY!).setSecrets({
-      OPENAI_OAUTH_REFRESH_TOKEN: "integration-openai",
-    });
-    const { stub } = await initNamedSession(sessionName);
-    const sandboxToken = "provider-broker-legacy-token";
-    await seedSandboxAuth(stub, { authToken: sandboxToken, sandboxId: "sandbox-legacy" });
-
-    const response = await SELF.fetch(
-      `https://test.local/sessions/${sessionName}/provider-auth/openai/access-token`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${sandboxToken}` },
-      }
-    );
-
-    expect(response.status).toBe(200);
-    expect(response.headers.get("Cache-Control")).toBe("no-store");
-    await expect(response.json()).resolves.toEqual({
-      accessToken: "integration-openai-access-token",
-      expiresIn: 3600,
-      providerMetadata: { accountId: "acct-integration" },
-    });
   });
 
   it("brokers only the account pinned to the trusted session auth row", async () => {
@@ -461,14 +397,6 @@ describe("provider account sandbox broker route", () => {
       externalAccountId: "acct-pinned",
     });
     expect(JSON.stringify(body)).not.toContain("never-returned");
-    const legacyBypass = await SELF.fetch(
-      `https://test.local/sessions/${sessionName}/openai-token-refresh`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${sandboxToken}` },
-      }
-    );
-    expect(legacyBypass.status).toBe(409);
   });
 });
 
@@ -613,5 +541,128 @@ describe("keyless Google Vertex AI account (application default credentials)", (
       body: { providerAccountId: account.id },
     });
     expect(set.status).toBe(200);
+  });
+});
+
+describe("keyless Amazon Bedrock account (AWS default credentials)", () => {
+  beforeEach(cleanD1TablesWithoutProviders);
+  afterEach(cleanD1TablesWithoutProviders);
+
+  async function connect(fields: Record<string, unknown> = { region: "eu-west-1" }) {
+    return managementFetch("/model-provider-accounts", {
+      method: "POST",
+      body: { provider: "amazon-bedrock", displayName: "AWS default", fields },
+    });
+  }
+
+  it("saves the region directly, with no OAuth, and returns it for editing", async () => {
+    const created = await connect();
+    expect(created.status).toBe(201);
+    expectPrivateNoStore(created);
+    const body = await created.json<{ account: { id: string; config: unknown } }>();
+    expect(body.account).toMatchObject({
+      provider: "amazon-bedrock",
+      status: "active",
+      config: { region: "eu-west-1" },
+    });
+    const list = await managementFetch("/model-provider-accounts?provider=amazon-bedrock");
+    await expect(list.json()).resolves.toMatchObject({
+      accounts: [{ id: body.account.id, config: { region: "eu-west-1" } }],
+    });
+    await expect(
+      managementFetch("/model-provider-account-defaults").then((r) => r.json())
+    ).resolves.toMatchObject({
+      defaults: [{ provider: "amazon-bedrock", providerAccountId: body.account.id }],
+    });
+  });
+
+  it("rejects a connection with no region", async () => {
+    expect((await connect({})).status).toBe(400);
+  });
+
+  it("rejects a region outside the supported list", async () => {
+    expect((await connect({ region: "xx-fake-1" })).status).toBe(400);
+  });
+
+  it("counts as a connected subscription, not as an API key", async () => {
+    await connect();
+    const statuses = await managementFetch("/model-providers").then((r) =>
+      r.json<{ providers: Array<{ id: string; subscription: unknown; apiKey: unknown }> }>()
+    );
+    const bedrock = statuses.providers.find((p) => p.id === "amazon-bedrock");
+    expect(bedrock?.subscription).toEqual({ connected: true, accounts: 1 });
+    expect(bedrock?.apiKey).toMatchObject({ configured: false });
+  });
+
+  it("stores the region encrypted, and nothing secret", async () => {
+    const { account } = await (await connect()).json<{ account: { id: string } }>();
+    const row = await env.DB.prepare(
+      "SELECT encrypted_payload FROM model_provider_account_credentials WHERE provider_account_id = ?"
+    )
+      .bind(account.id)
+      .first<{ encrypted_payload: string }>();
+    expect(row?.encrypted_payload).not.toContain("eu-west-1");
+    const state = await new ProviderCredentialStore(
+      env.DB,
+      env.PROVIDER_ACCOUNTS_ENCRYPTION_KEY!
+    ).readCredentialState(account.id, "amazon-bedrock");
+    expect(state?.payload).toEqual({
+      kind: "aws_default_credentials",
+      fields: { region: "eu-west-1" },
+    });
+    expect(state?.accessTokenExpiresAt).toBeNull();
+  });
+
+  it("replaces the region on reconnect and rejects verification", async () => {
+    const { account } = await (await connect()).json<{ account: { id: string } }>();
+    const edited = await managementFetch(`/model-provider-accounts/${account.id}/reconnect`, {
+      method: "POST",
+      body: { provider: "amazon-bedrock", fields: { region: "us-west-2" } },
+    });
+    expect(edited.status).toBe(200);
+    await expect(edited.json()).resolves.toMatchObject({
+      account: { config: { region: "us-west-2" } },
+    });
+    const verify = await managementFetch(`/model-provider-accounts/${account.id}/verify`, {
+      method: "POST",
+    });
+    expect(verify.status).toBe(409);
+  });
+
+  it("rejects a secret field, an unknown field and an unsafe region", async () => {
+    expect((await connect({ apiKey: "ABSKx" })).status).toBe(400);
+    expect((await connect({ region: "us-east-1", profile: "x" })).status).toBe(400);
+    expect((await connect({ region: "evil.com/x" })).status).toBe(400);
+  });
+
+  it("delivers no credential to the sandbox on either runtime route", async () => {
+    const { account } = await (await connect()).json<{ account: { id: string } }>();
+    const sessionName = `keyless-bedrock-${Date.now()}`;
+    const { stub } = await initNamedSession(sessionName, {
+      providerAuth: [
+        { provider: "openai", authMode: "api_key", selectionSource: "explicit" },
+        { provider: "xai", authMode: "api_key", selectionSource: "explicit" },
+        { provider: "anthropic", authMode: "api_key", selectionSource: "explicit" },
+        {
+          provider: "amazon-bedrock",
+          authMode: "provider_account",
+          providerAccountId: account.id,
+          selectionSource: "explicit",
+        },
+      ],
+    });
+    await seedSandboxAuth(stub, { authToken: "keyless-token", sandboxId: "sandbox-keyless" });
+    for (const route of ["access-token", "runtime-credential"]) {
+      const response = await SELF.fetch(
+        `https://test.local/sessions/${sessionName}/provider-auth/amazon-bedrock/${route}`,
+        {
+          method: "POST",
+          headers: { Authorization: "Bearer keyless-token", "X-Sandbox-ID": "sandbox-keyless" },
+        }
+      );
+      expect(response.status).toBe(409);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      expect(await response.text()).toContain("keyless");
+    }
   });
 });
