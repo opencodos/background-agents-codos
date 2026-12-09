@@ -42,6 +42,7 @@ import {
   formatForwardedContext,
   formatInterimThreadContext,
 } from "../messages/context";
+import { maybeAskModeInstruction } from "../messages/ask-mode";
 import { storePendingRequest } from "../pending-requests/pending-request-store";
 import { deliverPrompt } from "../sessions/prompt-delivery";
 import { markTurnRunning } from "../sessions/running-turn-store";
@@ -115,7 +116,7 @@ function parseMessageEventContent(
   event: { text: string; files?: SlackMessageFile[]; attachments?: SlackMessageAttachment[] },
   traceId?: string
 ): IncomingMessageContent {
-  const parsedFlags = parseInlinePromptFlags(stripMentions(event.text));
+  const parsedFlags = parseInlinePromptFlags(stripMentions(event.text), { allowModeFlags: true });
   const forwarded = collectForwardedMessages(event.attachments);
   return {
     text: parsedFlags.ok ? parsedFlags.text : "",
@@ -322,6 +323,8 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
     if (hasInlineOverrides) {
       scheduleStartingStatus(scheduleBackground, env, channel, threadTs, traceId);
     }
+    // `!ask` on the opening request keeps the whole thread in ask mode.
+    const askMode = existingSession.askMode === true;
     const callbackContext: CallbackContext = {
       source: "slack",
       channel,
@@ -330,6 +333,7 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       model: turnPlan?.effective.model ?? existingSession.model,
       reasoningEffort: turnPlan?.effective.reasoningEffort ?? existingSession.reasoningEffort,
       reactionMessageTs: ts,
+      ...(askMode ? { askMode } : {}),
     };
     const channelContext = channelName ? formatChannelContext(channelName, channelDescription) : "";
     // The session already has its own turns, so only forward the human
@@ -360,10 +364,12 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       : "";
     const promptResult = await deliverPrompt(env, {
       sessionId: existingSession.sessionId,
-      content:
+      content: maybeAskModeInstruction(
+        askMode,
         channelContext +
-        interimContext +
-        formatAttributedRequest(actor.senderLabel, requestText, forwarded.entries),
+          interimContext +
+          formatAttributedRequest(actor.senderLabel, requestText, forwarded.entries)
+      ),
       authorId: `slack:${user}`,
       attachments: await preparePromptImageAttachments(
         env,
@@ -564,6 +570,7 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       // re-fetched from Slack when the user resolves the clarification.
       sourceMessage: images.length > 0 ? { ts, threadTs } : undefined,
       launchPlan,
+      askMode: inlinePromptOptions.mode === "ask" || undefined,
       classification: {
         targetId: result.target ? targetId(result.target) : undefined,
         confidence: result.confidence,
@@ -621,6 +628,7 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
     contextImages: threadHistory?.images,
     imageOnly,
     launchPlan,
+    askMode: inlinePromptOptions.mode === "ask",
     launchSettings,
     traceId,
   });
@@ -668,7 +676,7 @@ export async function handleAppMention(
     });
     return;
   }
-  const parsedFlags = parseInlinePromptFlags(stripMentions(event.text));
+  const parsedFlags = parseInlinePromptFlags(stripMentions(event.text), { allowModeFlags: true });
   const messageText = parsedFlags.ok ? parsedFlags.text : "";
   const threadKey = event.thread_ts || event.ts;
   if (messageText && parsedFlags.ok && !hasInlinePromptOptions(parsedFlags.options))
