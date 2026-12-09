@@ -11,6 +11,7 @@ import {
   getIntegrationGlobalSettingsSchema,
   getIntegrationRepoSettingsSchema,
   normalizeRoutingRules,
+  sessionCardEmojiSchema,
   slackRoutingRuleSchema,
   type EnvironmentSettingsIntegrationId,
   type IntegrationId,
@@ -861,6 +862,8 @@ export class IntegrationSettingsStore {
             "providerSelections",
             "mentionsPolicy",
             "unboundChannels",
+            "sessionCard",
+            "sessionCardEmoji",
             "routingRules",
             "sessionInstructions",
             "classificationModel",
@@ -878,6 +881,19 @@ export class IntegrationSettingsStore {
       typeof settings.agentNotificationsEnabled !== "boolean"
     ) {
       throw new IntegrationSettingsValidationError("agentNotificationsEnabled must be a boolean");
+    }
+
+    if (settings.sessionCard !== undefined && typeof settings.sessionCard !== "boolean") {
+      throw new IntegrationSettingsValidationError("sessionCard must be a boolean");
+    }
+
+    if (settings.sessionCardEmoji !== undefined) {
+      const emoji = sessionCardEmojiSchema.safeParse(settings.sessionCardEmoji);
+      if (!emoji.success) {
+        throw new IntegrationSettingsValidationError(
+          `sessionCardEmoji is invalid: ${emoji.error.issues[0]?.message ?? "bad value"}`
+        );
+      }
     }
 
     this.validateAgentSelection(settings, level);
