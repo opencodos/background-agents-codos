@@ -174,6 +174,7 @@ describe("startSessionAndSendPrompt team boundaries", () => {
         "high",
         undefined,
         teamId,
+        false,
         false
       );
       expect(storeThreadSession).toHaveBeenCalledWith(

@@ -11,6 +11,7 @@
  */
 
 import { createKvCacheStore } from "@open-inspect/shared/cache-store";
+import { EXECUTION_STOPPED_ERROR } from "@open-inspect/shared/types/session-api";
 import { z } from "zod";
 import type { Env } from "../types";
 
@@ -22,11 +23,18 @@ const STOP_REQUESTED_TTL_MS = 5 * 60 * 1000;
 const COMPLETED_MESSAGE_TTL_MS = 10 * 60 * 1000;
 
 /** The control plane's failure reason for an execution stopped on request. */
-export const STOP_FAILURE_ERROR = "Execution was stopped";
+export const STOP_FAILURE_ERROR = EXECUTION_STOPPED_ERROR;
+
+/** How a turn ended, kept with its tombstone for a card created after the turn settled. */
+export type TurnOutcome = "done" | "failed" | "stopped";
+
+const completedMessageSchema = z.object({ outcome: z.enum(["done", "failed", "stopped"]) });
 
 const runningTurnSchema = z.object({
   sessionId: z.string().min(1),
   messageIds: z.array(z.string().min(1)),
+  /** The session has a status card, which renders Stop and the end of the turn itself. */
+  card: z.literal(true).optional(),
   /** The acknowledgement message carrying the Stop button, when the session has one. */
   ack: z
     .object({
@@ -89,18 +97,21 @@ export async function markTurnRunning(
   env: Env,
   channel: string,
   threadTs: string,
-  turn: { sessionId: string; messageId: string; ack?: RunningTurn["ack"] }
+  turn: { sessionId: string; messageId: string; ack?: RunningTurn["ack"]; card?: boolean }
 ): Promise<boolean> {
   const store = createKvCacheStore(env.SLACK_KV);
-  if ((await store.get(getCompletedMessageKey(turn.sessionId, turn.messageId))) === "1") {
+  if ((await store.get(getCompletedMessageKey(turn.sessionId, turn.messageId))) !== null) {
     return false;
   }
   const previous = await lookupRunningTurn(env, channel, threadTs).catch(() => null);
   const same = previous?.sessionId === turn.sessionId ? previous : undefined;
   await writeRunningTurn(env, channel, threadTs, {
     sessionId: turn.sessionId,
-    messageIds: [...(same?.messageIds ?? []), turn.messageId],
+    messageIds: same?.messageIds.includes(turn.messageId)
+      ? same.messageIds
+      : [...(same?.messageIds ?? []), turn.messageId],
     ack: turn.ack ?? same?.ack,
+    ...(turn.card || same?.card ? { card: true as const } : {}),
   });
   return true;
 }
@@ -114,14 +125,18 @@ export async function finishTurn(
   channel: string,
   threadTs: string,
   sessionId: string,
-  messageId: string
+  messageId: string,
+  outcome: TurnOutcome = "done"
 ): Promise<{ ack: RunningTurn["ack"] } | null> {
+  // Always leave a tombstone: a marker written late skips the message, and a card created
+  // or a turn accepted after this completion reads the outcome from it.
+  await createKvCacheStore(env.SLACK_KV).put(
+    getCompletedMessageKey(sessionId, messageId),
+    JSON.stringify({ outcome }),
+    { ttlMs: COMPLETED_MESSAGE_TTL_MS }
+  );
   const turn = await lookupRunningTurn(env, channel, threadTs);
   if (!turn || turn.sessionId !== sessionId || !turn.messageIds.includes(messageId)) {
-    // Not recorded (yet): leave a tombstone so a marker written late skips it.
-    await createKvCacheStore(env.SLACK_KV).put(getCompletedMessageKey(sessionId, messageId), "1", {
-      ttlMs: COMPLETED_MESSAGE_TTL_MS,
-    });
     return null;
   }
   const remaining = turn.messageIds.filter((id) => id !== messageId);
@@ -153,6 +168,21 @@ export async function markStopRequested(
 /** The stop did not go through. */
 export async function clearStopRequested(env: Env, sessionId: string): Promise<void> {
   await createKvCacheStore(env.SLACK_KV).delete(getStopRequestedKey(sessionId));
+}
+
+/** How a message's turn ended, when it settled before its marker was written; null otherwise. */
+export async function lookupCompletedOutcome(
+  env: Env,
+  sessionId: string,
+  messageId: string
+): Promise<TurnOutcome | null> {
+  const data = await createKvCacheStore(env.SLACK_KV).get(
+    getCompletedMessageKey(sessionId, messageId),
+    "json"
+  );
+  const parsed = completedMessageSchema.safeParse(data);
+  // A tombstone without a readable outcome still means the turn ended.
+  return parsed.success ? parsed.data.outcome : data === null ? null : "done";
 }
 
 /**

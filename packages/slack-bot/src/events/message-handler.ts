@@ -14,6 +14,7 @@ import {
   toImageAttachments,
   type SlackImageAttachment,
 } from "../attachments";
+import { applyCardEvent } from "../card/update";
 import { createClassifier } from "../classifier";
 import {
   CHANNEL_BINDING_UNAVAILABLE_MESSAGE,
@@ -45,7 +46,7 @@ import {
 import { maybeAskModeInstruction } from "../messages/ask-mode";
 import { storePendingRequest } from "../pending-requests/pending-request-store";
 import { deliverPrompt } from "../sessions/prompt-delivery";
-import { markTurnRunning } from "../sessions/running-turn-store";
+import { lookupCompletedOutcome, markTurnRunning } from "../sessions/running-turn-store";
 import { stopRunningTurn } from "../sessions/stop-session";
 import { checkPublicationAccess } from "../sessions/control-plane-client";
 import { resolveEnrolledSlackActor } from "../sessions/enrolled-actor";
@@ -260,7 +261,8 @@ async function stopFromKeyword(
     await postEphemeral(env.SLACK_BOT_TOKEN, channel, user, outcome.message, {
       thread_ts: threadTs,
     });
-  } else if (outcome.kind === "requested") {
+  } else if (outcome.kind === "requested" && !outcome.card) {
+    // With a card, it says who asked; a reply would only repeat it.
     await postMessage(env.SLACK_BOT_TOKEN, channel, formatStopRequestedNotice(user), {
       thread_ts: threadTs,
     });
@@ -362,6 +364,7 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       reasoningEffort: turnPlan?.effective.reasoningEffort ?? existingSession.reasoningEffort,
       reactionMessageTs: ts,
       ...(askMode ? { askMode } : {}),
+      ...(existingSession.sessionCard ? { sessionCard: true as const } : {}),
     };
     const channelContext = channelName ? formatChannelContext(channelName, channelDescription) : "";
     // The session already has its own turns, so only forward the human
@@ -413,9 +416,31 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       traceId,
     });
     if (promptResult.ok) {
+      // A fast follow-up can finish before it is accepted here; its completion already
+      // left a tombstone, and adding the finished message to the card would strand it.
+      const finished = existingSession.sessionCard
+        ? await lookupCompletedOutcome(
+            env,
+            existingSession.sessionId,
+            promptResult.data.messageId
+          ).catch(() => null)
+        : null;
+      const messageId = promptResult.data.messageId;
+      const card = existingSession.sessionCard
+        ? await applyCardEvent(
+            env,
+            existingSession.sessionId,
+            finished === null
+              ? { type: "turn_accepted", messageId }
+              : finished === "stopped"
+                ? { type: "turn_stopped", messageId }
+                : { type: "turn_completed", messageId, success: finished !== "failed" }
+          )
+        : null;
       await markTurnRunning(env, channel, threadTs, {
         sessionId: existingSession.sessionId,
         messageId: promptResult.data.messageId,
+        card: existingSession.sessionCard === true,
       }).catch((error: unknown) =>
         log.warn("running_turn.mark_failed", {
           trace_id: traceId,
@@ -433,6 +458,8 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       if (!interimFetchFailed) {
         await advanceLastPromptTs(env, channel, threadTs, ts);
       }
+      // With a card, the state reaction on the original message replaces the eyes.
+      if (card) return;
       const reactionResult = await addReaction(env.SLACK_BOT_TOKEN, channel, ts, "eyes");
       if (!reactionResult.ok && reactionResult.error !== "already_reacted") {
         log.warn("slack.reaction.add", {
@@ -664,7 +691,14 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
   if (ackTs) {
     await announceLaunchedSession(
       env,
-      { channel, threadTs: threadKey, ackTs, ownerUserId: user, session: sessionResult },
+      {
+        channel,
+        threadTs: threadKey,
+        ackTs,
+        ownerUserId: user,
+        originTs: ts,
+        session: sessionResult,
+      },
       scheduleBackground,
       traceId
     );
