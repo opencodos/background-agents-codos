@@ -147,11 +147,26 @@ describe("sessions API route (POST)", () => {
     expect(response.status).toBe(201);
     expect(controlPlaneUserFetch).toHaveBeenCalledWith(
       "/sessions",
-      expect.objectContaining({ method: "POST" })
+      expect.objectContaining({ method: "POST" }),
+      expect.anything()
     );
     const sent = controlPlaneBody();
     expect(sent).toEqual({ repoOwner: "o", repoName: "r", model: "m", harness: "claude" });
     expect(getServerAuthSession).not.toHaveBeenCalled();
+  });
+
+  it("gives session creation a longer control-plane timeout than reads", async () => {
+    vi.mocked(controlPlaneUserFetch).mockResolvedValue(
+      Response.json({ id: "sess1" }, { status: 201 })
+    );
+
+    await POST(postRequest({ repoOwner: "o", repoName: "r", model: "m", harness: "claude" }));
+
+    expect(controlPlaneUserFetch).toHaveBeenCalledWith(
+      "/sessions",
+      expect.objectContaining({ method: "POST" }),
+      { timeoutMs: 60_000 }
+    );
   });
 
   it("forwards environmentId for environment launches", async () => {

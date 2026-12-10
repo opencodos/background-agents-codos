@@ -31,6 +31,12 @@ export async function GET(request: NextRequest) {
   }
 }
 
+/**
+ * Creating a session resolves its target, skills and provider auth and initializes the session
+ * object, which can outlast the default control-plane request timeout; reads stay on the default.
+ */
+const SESSION_CREATE_TIMEOUT_MS = 60_000;
+
 export async function POST(request: NextRequest) {
   const rejection = rejectMissingBrowserSessionCookie(request);
   if (rejection) return rejection;
@@ -60,10 +66,11 @@ export async function POST(request: NextRequest) {
       visibility: body.visibility,
     };
 
-    const response = await controlPlaneUserFetch("/sessions", {
-      method: "POST",
-      body: JSON.stringify(sessionBody),
-    });
+    const response = await controlPlaneUserFetch(
+      "/sessions",
+      { method: "POST", body: JSON.stringify(sessionBody) },
+      { timeoutMs: SESSION_CREATE_TIMEOUT_MS }
+    );
 
     const data = await response.json();
     return NextResponse.json(data, { status: response.status });
