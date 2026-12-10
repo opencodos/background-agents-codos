@@ -161,8 +161,12 @@ test("the Slack bot's SESSION_CARD binding ships with its migration", () => {
   const slack = worker(plan({}), "slack-bot").wrangler;
   assert.deepEqual(slack.durable_objects.bindings, [
     { name: "SESSION_CARD", class_name: "SessionCardDO" },
+    { name: "ESCALATION_LOCK", class_name: "EscalationLockDO" },
   ]);
-  assert.deepEqual(slack.migrations, [{ tag: "v1", new_sqlite_classes: ["SessionCardDO"] }]);
+  assert.deepEqual(slack.migrations, [
+    { tag: "v1", new_sqlite_classes: ["SessionCardDO"] },
+    { tag: "v2-escalation-lock", new_sqlite_classes: ["EscalationLockDO"] },
+  ]);
 });
 
 // ---------------------------------------------------------------------------
@@ -580,4 +584,32 @@ test("deploy.env.example documents every setting", async () => {
     names.filter((name) => !documented.has(name)),
     []
   );
+});
+
+test("the slack-bot Worker ships the escalation lock and its optional secrets", () => {
+  const unset = worker(plan(), "slack-bot");
+  assert.deepEqual(unset.wrangler.durable_objects.bindings, [
+    { name: "SESSION_CARD", class_name: "SessionCardDO" },
+    { name: "ESCALATION_LOCK", class_name: "EscalationLockDO" },
+  ]);
+  assert.deepEqual(unset.wrangler.migrations, [
+    { tag: "v1", new_sqlite_classes: ["SessionCardDO"] },
+    { tag: "v2-escalation-lock", new_sqlite_classes: ["EscalationLockDO"] },
+  ]);
+  const names = [
+    "OPS_SLACK_SIGNING_SECRET",
+    "OPS_SLACK_BOT_TOKEN",
+    "FLEET_LINEAR_API_KEY",
+    "FLEET_LINEAR_CLIENT_ID",
+    "FLEET_LINEAR_CLIENT_SECRET",
+  ];
+  const none = secretActions(unset);
+  for (const name of names) {
+    assert.equal(none.upload[name], undefined);
+    assert.ok(none.remove.includes(name), `${name} is removed while unconfigured`);
+  }
+  const set = secretActions(
+    worker(plan(Object.fromEntries(names.map((n) => [n, `v-${n}`]))), "slack-bot")
+  );
+  for (const name of names) assert.equal(set.upload[name], `v-${name}`);
 });
