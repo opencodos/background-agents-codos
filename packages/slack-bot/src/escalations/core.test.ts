@@ -35,8 +35,12 @@ describe("escalation core", () => {
   });
 
   it("rejects a malformed button value", () => {
-    expect(parseButtonValue('{"i":"COD-1","h":"abc"}')).toEqual({ i: "COD-1", h: "abc" });
+    expect(parseButtonValue('{"i":"COD-1","h":"abc","c":"c1"}')).toEqual({
+      i: "COD-1",
+      h: "abc",
+      c: "c1",
+    });
     expect(parseButtonValue("nope")).toBeNull();
-    expect(parseButtonValue('{"i":"","h":"x"}')).toBeNull();
+    expect(parseButtonValue('{"i":"","h":"x","c":"c"}')).toBeNull();
   });
 });

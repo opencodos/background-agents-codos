@@ -22,6 +22,8 @@ export interface Env {
 
   // One Durable Object per session card (see card/card-do.ts). Without it no card is created.
   SESSION_CARD?: DurableObjectNamespace;
+  // Per-issue lock for escalation decisions (escalations/lock.ts)
+  ESCALATION_LOCK?: DurableObjectNamespace;
 
   // Service binding to control plane
   CONTROL_PLANE: ControlPlaneFetcher;

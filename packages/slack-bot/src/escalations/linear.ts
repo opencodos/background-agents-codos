@@ -1,9 +1,11 @@
 import {
+  DESCRIPTION_SOURCE,
   ESCALATED_LABEL,
   ESCALATION_KIND_MARKER,
   SIZED_MARKER,
   extractRecommendation,
   recommendationHash,
+  type ButtonValue,
   type Disposition,
 } from "./core";
 import type { Env } from "../types";
@@ -90,7 +92,7 @@ export type Standing =
   | { ok: false; reason: "gone" | "not_escalated" | "changed" | "answered" };
 
 /** Whether the escalation the message showed still stands, re-read from Linear at click time. */
-export async function standing(issue: LinearIssue | null, hash: string): Promise<Standing> {
+export async function standing(issue: LinearIssue | null, button: ButtonValue): Promise<Standing> {
   if (!issue) return { ok: false, reason: "gone" };
   if (!issue.labels.nodes.some((label) => label.name === ESCALATED_LABEL)) {
     return { ok: false, reason: "not_escalated" };
@@ -98,12 +100,17 @@ export async function standing(issue: LinearIssue | null, hash: string): Promise
   const comments = [...issue.comments.nodes].sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   const newest = comments.filter((c) => c.body.includes(ESCALATION_KIND_MARKER)).at(-1);
   const source = newest ?? {
+    id: DESCRIPTION_SOURCE,
     body: issue.description ?? "",
     createdAt: issue.createdAt,
   };
   if (!source.body.includes(ESCALATION_KIND_MARKER)) return { ok: false, reason: "changed" };
+  // The message was posted for one escalation: a newer or rewritten one is a different question.
+  if (source.id !== button.c) return { ok: false, reason: "changed" };
   const recommendation = extractRecommendation(source.body);
-  if ((await recommendationHash(recommendation)) !== hash) return { ok: false, reason: "changed" };
+  if ((await recommendationHash(recommendation)) !== button.h) {
+    return { ok: false, reason: "changed" };
+  }
   const after = comments.filter((c) => c.createdAt > source.createdAt);
   if (after.some((c) => c.user && !c.user.app)) return { ok: false, reason: "answered" };
   return {

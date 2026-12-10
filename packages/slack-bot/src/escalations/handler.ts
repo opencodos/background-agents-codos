@@ -1,5 +1,6 @@
 import { getUserInfo, openView, postEphemeral, updateMessage } from "@open-inspect/shared/slack";
 import { createLogger } from "../logger";
+import { acquireLock, releaseLock } from "./lock";
 import type { BackgroundTaskScheduler, Env, SlackInteractionPayload } from "../types";
 import {
   ANSWER_BLOCK_ID,
@@ -26,7 +27,7 @@ const VERBS: Record<EscalationAction, string> = {
 
 /** The buttons are inert until the fleet's Linear credentials are set. */
 export function escalationsEnabled(env: Env): boolean {
-  return Boolean(env.FLEET_LINEAR_API_KEY && env.FLEET_LINEAR_APP_TOKEN);
+  return Boolean(env.FLEET_LINEAR_API_KEY && env.FLEET_LINEAR_APP_TOKEN && env.ESCALATION_LOCK);
 }
 
 interface Click {
@@ -168,9 +169,10 @@ async function openAnswerModal(
     readIssue(env, click.value.i),
   ]);
   if (!person) return;
-  const state = await standing(issue, click.value.h);
+  const state = await standing(issue, click.value);
   if (!state.ok) {
     await tell(token, click, REASONS[state.reason]);
+    await settleStale(token, click, REASONS[state.reason]);
     return;
   }
   await env.SLACK_KV.put(messageKey(click.channel, click.ts), JSON.stringify(click.settledBlocks), {
@@ -195,13 +197,22 @@ async function openAnswerModal(
 
 const today = () => new Date().toISOString().slice(0, 10);
 
+/** Take the buttons off a message whose escalation is already settled, once; a failure is only logged. */
+async function settleStale(token: string, click: Click, text: string) {
+  const res = await updateMessage(token, click.channel, click.ts, text, {
+    blocks: [...click.settledBlocks, { type: "context", elements: [{ type: "mrkdwn", text }] }],
+  });
+  if (!res.ok) log.warn("escalations.stale_update_failed", { error: res.error });
+}
+
 /** Check, write the decision comment, then the one issueUpdate, then settle the message. Idempotent. */
 export async function decide(env: Env, token: string, click: Click): Promise<void> {
   const person = await authorize(env, token, click);
   if (!person) return;
-  const state = await standing(await readIssue(env, click.value.i), click.value.h);
+  const state = await standing(await readIssue(env, click.value.i), click.value);
   if (!state.ok) {
     await tell(token, click, REASONS[state.reason]);
+    await settleStale(token, click, REASONS[state.reason]);
     return;
   }
   if (click.action === "approve" && !state.recommendation) {
@@ -213,40 +224,50 @@ export async function decide(env: Env, token: string, click: Click): Promise<voi
     return;
   }
 
-  // Best-effort guard against a double click or a Slack retry; the re-read above is the real one.
-  const lock = `esc:lock:${state.issue.id}`;
-  if (await env.SLACK_KV.get(lock)) {
+  if (!(await acquireLock(env, state.issue.id))) {
     await tell(token, click, "Already being handled.");
     return;
   }
-  await env.SLACK_KV.put(lock, click.userId, { expirationTtl: 300 });
 
+  let recorded = false;
   try {
     const body = decisionComment(
       person.name,
       today(),
       decisionText(click.action, state.recommendation, click.answer ?? "")
     );
-    // A retry after a half-finished write finds its own comment and only finishes the update.
-    if (!state.comments.some((c) => c.body === body)) {
+    // A retry after a half-finished write finds its own comment and only redoes the update.
+    recorded = state.comments.some((c) => c.body === body);
+    if (!recorded) {
       await commentOnIssue(env, state.issue.id, body);
+      recorded = true;
     }
     await applyDisposition(env, state.issue, dispositionFor(click.action, state.hasSizing));
   } catch (error) {
-    await env.SLACK_KV.delete(lock);
     await tell(
       token,
       click,
-      "Linear refused the write. Nothing was settled; try again or use Linear."
+      recorded
+        ? "Decision recorded; requeue failed. Click again to retry."
+        : "Linear refused the write. Nothing was settled; try again or use Linear."
     );
     throw error;
+  } finally {
+    await releaseLock(env, state.issue.id).catch(logFailure);
   }
 
   const summary = `${VERBS[click.action]} by <@${click.userId}>: <${state.issue.url}|${state.issue.identifier}>`;
-  await updateMessage(token, click.channel, click.ts, summary, {
+  const res = await updateMessage(token, click.channel, click.ts, summary, {
     blocks: [
       ...click.settledBlocks,
       { type: "context", elements: [{ type: "mrkdwn", text: summary }] },
     ],
   });
+  if (!res.ok) {
+    await tell(
+      token,
+      click,
+      `${summary}. The message could not be updated (${res.error}); its buttons stay until someone clicks them again.`
+    );
+  }
 }

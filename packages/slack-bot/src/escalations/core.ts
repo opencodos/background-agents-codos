@@ -13,6 +13,7 @@ export const ANSWER_INPUT_ID = "esc_answer_input";
 
 export const ESCALATED_LABEL = "agent-escalated";
 export const SIZED_MARKER = "Sized by the triage-ticket automation";
+export const DESCRIPTION_SOURCE = "description";
 export const ESCALATION_KIND_MARKER = "\nEscalation kind: ";
 
 /** A bare "yes" clears no gate: a decision names what it settles. */
@@ -25,6 +26,8 @@ export interface ButtonValue {
   i: string;
   /** Hash of the recommendation the message showed. */
   h: string;
+  /** Id of the escalation comment the message was posted for, or "description" for a ticket filed escalated. */
+  c: string;
 }
 
 export function escalationActionOf(actionId: string | undefined): EscalationAction | null {
@@ -44,8 +47,14 @@ export function parseButtonValue(raw: string | undefined): ButtonValue | null {
   if (!raw) return null;
   try {
     const parsed = JSON.parse(raw) as Partial<ButtonValue>;
-    if (typeof parsed.i === "string" && parsed.i && typeof parsed.h === "string") {
-      return { i: parsed.i, h: parsed.h };
+    if (
+      typeof parsed.i === "string" &&
+      parsed.i &&
+      typeof parsed.h === "string" &&
+      typeof parsed.c === "string" &&
+      parsed.c
+    ) {
+      return { i: parsed.i, h: parsed.h, c: parsed.c };
     }
   } catch {
     // fall through

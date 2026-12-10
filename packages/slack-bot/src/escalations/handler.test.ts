@@ -21,6 +21,8 @@ interface World {
   labels: string[];
   comments: Comment[];
   calls: { target: string; body: Record<string, unknown> }[];
+  failUpdate: boolean;
+  failChatUpdate: boolean;
 }
 
 let world: World;
@@ -45,6 +47,8 @@ function freshWorld(): World {
       },
     ],
     calls: [],
+    failUpdate: false,
+    failChatUpdate: false,
   };
 }
 
@@ -87,6 +91,9 @@ function fakeFetch(input: string | URL | Request, init?: RequestInit) {
         },
       });
     }
+    if (method === "chat.update" && world.failChatUpdate) {
+      return json({ ok: false, error: "message_not_found" });
+    }
     if (method === "chat.postEphemeral") return json({ ok: true, message_ts: "1" });
     return json({ ok: true });
   }
@@ -102,6 +109,11 @@ function fakeFetch(input: string | URL | Request, init?: RequestInit) {
     return json({ data: { users: { nodes: [{ id: `agent:${vars.name}` }] } } });
   }
   const isComment = query.includes("commentCreate");
+  if (!isComment && world.failUpdate) {
+    return Promise.resolve(
+      new Response(JSON.stringify({ errors: [{ message: "boom" }] }), { status: 500 })
+    );
+  }
   world.calls.push({
     target: isComment ? "linear:comment" : "linear:update",
     body: { auth, ...vars },
@@ -119,6 +131,26 @@ function fakeFetch(input: string | URL | Request, init?: RequestInit) {
   return json({ data: { commentCreate: { success: true }, issueUpdate: { success: true } } });
 }
 
+/** A Durable Object namespace whose objects hold one lock each, like EscalationLockDO. */
+function fakeLockNamespace() {
+  const held = new Set<string>();
+  return {
+    idFromName: (name: string) => name,
+    get: (name: string) => ({
+      fetch: async (url: string) => {
+        if (url.endsWith("/release")) {
+          held.delete(name);
+          return new Response("released");
+        }
+        if (held.has(name)) return new Response("held", { status: 409 });
+        held.add(name);
+        return new Response("acquired");
+      },
+    }),
+    held,
+  } as unknown as DurableObjectNamespace & { held: Set<string> };
+}
+
 let env: Env;
 const writes = () => world.calls.filter((c) => c.target.startsWith("linear:"));
 const ephemeral = () =>
@@ -127,10 +159,15 @@ const ephemeral = () =>
 async function click(
   action: string,
   recommendation: string = REC,
-  extra: Partial<SlackInteractionPayload> = {}
+  extra: Partial<SlackInteractionPayload> = {},
+  commentId = "c1"
 ) {
   const pending: Promise<void>[] = [];
-  const value = JSON.stringify({ i: "COD-1", h: await recommendationHash(recommendation) });
+  const value = JSON.stringify({
+    i: "COD-1",
+    h: await recommendationHash(recommendation),
+    c: commentId,
+  });
   const response = await handleEscalationInteraction(
     {
       type: "block_actions",
@@ -158,7 +195,7 @@ async function submit(text: string) {
       view: {
         callback_id: "esc_answer",
         private_metadata: JSON.stringify({
-          value: { i: "COD-1", h: await recommendationHash(REC) },
+          value: { i: "COD-1", h: await recommendationHash(REC), c: "c1" },
           channel: "C1",
           ts: "1.1",
         }),
@@ -177,6 +214,7 @@ beforeEach(() => {
   world = freshWorld();
   env = {
     SLACK_KV: createMockKV(),
+    ESCALATION_LOCK: fakeLockNamespace(),
     FLEET_LINEAR_API_KEY: "lin_api_read",
     FLEET_LINEAR_APP_TOKEN: "app-token",
   } as unknown as Env;
@@ -313,6 +351,57 @@ describe("escalation buttons", () => {
       createdAt: "2026-12-09T11:00:00Z",
       user: { id: "slack-app", app: true },
     });
+    await click("esc:approve");
+    expect(writes().map((w) => w.target)).toEqual(["linear:update"]);
+  });
+
+  it("refuses a click for an escalation that is no longer the newest", async () => {
+    world.comments.push({
+      id: "c9",
+      body: `Another question?\n\nRecommendation: ${REC}\n\nEscalation kind: product`,
+      createdAt: "2026-12-09T10:45:00Z",
+      user: { id: "bot", app: true },
+    });
+    await click("esc:approve");
+    expect(writes()).toEqual([]);
+    expect(ephemeral()[0]).toContain("escalation changed");
+  });
+
+  it("holds an atomic per-issue lock: a concurrent click writes nothing", async () => {
+    (env.ESCALATION_LOCK as unknown as { held: Set<string> }).held.add("issue-uuid");
+    await click("esc:approve");
+    expect(writes()).toEqual([]);
+    expect(ephemeral()[0]).toContain("Already being handled");
+    // and a finished decision frees it
+    (env.ESCALATION_LOCK as unknown as { held: Set<string> }).held.clear();
+    await click("esc:approve");
+    expect((env.ESCALATION_LOCK as unknown as { held: Set<string> }).held.size).toBe(0);
+  });
+
+  it("tells the clicker when the message update fails", async () => {
+    world.failChatUpdate = true;
+    await click("esc:approve");
+    expect(writes()).toHaveLength(2);
+    expect(ephemeral().at(-1)).toContain("could not be updated");
+  });
+
+  it("takes the buttons off a stale message on a later click", async () => {
+    await click("esc:approve");
+    world.calls = [];
+    await click("esc:close");
+    expect(writes()).toEqual([]);
+    const settle = world.calls.find((c) => c.target === "chat.update")!;
+    expect(JSON.stringify(settle.body.blocks)).not.toContain('"actions"');
+  });
+
+  it("tells the clicker a decision was recorded when only the requeue failed, then retries it", async () => {
+    world.failUpdate = true;
+    await click("esc:approve");
+    expect(writes().map((w) => w.target)).toEqual(["linear:comment"]);
+    expect(ephemeral().at(-1)).toContain("Decision recorded; requeue failed");
+
+    world.failUpdate = false;
+    world.calls = [];
     await click("esc:approve");
     expect(writes().map((w) => w.target)).toEqual(["linear:update"]);
   });
