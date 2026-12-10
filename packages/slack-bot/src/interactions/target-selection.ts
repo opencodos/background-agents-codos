@@ -21,6 +21,7 @@ import {
 } from "../pending-requests/pending-request-store";
 import {
   announceLaunchedSession,
+  markLaunchedSessionRunning,
   loadAuthoritativeSlackLaunchSettings,
   startSessionAndSendPrompt,
   type SlackLaunchSettings,
@@ -127,6 +128,7 @@ export async function handleTargetSelection(
     unattributedPrompt,
     turnPlan,
     launchPlan,
+    askMode,
     classification,
   } = pendingData;
   if (selectedBy !== userId) {
@@ -300,6 +302,7 @@ export async function handleTargetSelection(
     contextImages,
     imageOnly,
     launchPlan: resolvedLaunchPlan,
+    askMode,
     launchSettings,
     traceId,
   });
@@ -322,6 +325,12 @@ export async function handleTargetSelection(
       env,
       { channel, threadTs: threadKey, ackTs, ownerUserId: userId, session: sessionResult },
       scheduleBackground,
+      traceId
+    );
+  } else {
+    await markLaunchedSessionRunning(
+      env,
+      { channel, threadTs: threadKey, session: sessionResult },
       traceId
     );
   }

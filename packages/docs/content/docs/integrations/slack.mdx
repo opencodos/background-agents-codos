@@ -151,6 +151,16 @@ Model "openai/gpt-5.4" cannot run on the Claude Agent harness. A thread keeps th
 
 A `!reasoning`-only follow-up keeps the thread's session model, as a follow-up without flags does, even if an administrator has since disabled that model. The thread's harness was chosen to run that model, so the follow-up always runs.
 
+### Ask mode
+
+Start a request with `!ask` for a quick, read-only answer:
+
+```text
+@OpenInspect !ask where do we validate webhook signatures?
+```
+
+The agent is told to answer from the repository, docs, and tools without editing files, creating branches, or opening pull requests, and to reply concisely with the answer first. The completion reply has no **Create PR** button. Every follow-up in that thread stays in ask mode; to do normal work, start a new thread. `!ask` only takes effect on the request that starts a session. It combines with `!model` and `!reasoning` at the start of the request. Ask mode is an instruction to the agent, not a permission boundary: the sandbox is the same as in a normal session. It uses your usual model unless you pass `!model`.
+
 ### Image attachments
 
 Attach PNG, JPEG, WebP, or GIF images to a DM, to a channel request that mentions the bot, or to an interactive thread follow-up, with instructions or on their own (for example a screenshot with "fix the visible error"). Limits: at most six images per message, 10 MiB each. Images on earlier messages in the thread can also be forwarded as context; the current request's images take priority within the six-image limit.
@@ -205,6 +215,19 @@ The thread stays connected to the session for about 7 days. Replying after that,
 A failure on an existing mapping does not create a replacement session. A missing session or a channel-scope refusal produces a closed-thread message. On a follow-up 404, the bot separately checks publication access and marks the mapping closed only if that check confirms denial. An actor-specific 403 does not close the thread for other authorized people; neither does an actor-concealed 404 when publication to the channel remains allowed. The bot also rechecks bindings on mapped follow-ups. A closed mapping can reopen when its original binding matches again and publication is allowed.
 
 Each follow-up includes up to ten recent thread messages posted after the previous prompt and before the new one, encoded as untrusted records with speaker and timestamp. The bot adds an eyes reaction while it works on a follow-up and removes it when the completion reply is posted.
+
+### Stopping a running session
+
+While the agent is working on a request, its first working reply shows a **Stop** button next to
+**View Session**. Follow-up turns have no button; stop them, or any turn, by replying `stop` in the thread
+(mention the bot in a channel thread unless it is a solo thread; the message must be only the word,
+in any case, with no `!model` or other flags). Stopping
+asks the control plane to stop the session as you, so only people who may manage the session can do
+it; anyone else gets a message only they can see. The working reply then says a stop was requested
+by you, and the stopped run's failure is not posted separately. The control plane accepts a stop
+even if the agent had not started work yet, so the request is not a guarantee: the run's own
+completion is the outcome. Prompts queued behind it still run. The button goes away when the run
+finishes. A `stop` reply always asks the control plane to stop the thread's session, even if nothing seems to be running (the request then does nothing); it is never sent to the agent as a prompt.
 
 ## What gets posted back
 

@@ -21,6 +21,7 @@ import {
 } from "../attachments";
 import { getUserRepoBranchPreference } from "../branch-preferences";
 import {
+  buildSettledWorkingMessage,
   buildWorkingMessage,
   formatDisabledModelLaunchRefusal,
   formatHarnessLaunchRefusal,
@@ -29,6 +30,7 @@ import {
   scheduleStartingStatus,
   type LaunchModelSource,
 } from "../messages/blocks";
+import { maybeAskModeInstruction } from "../messages/ask-mode";
 import { formatChannelContext, formatThreadContext } from "../messages/context";
 import { branchPreferenceRepo, targetLabel, type SlackSessionTarget } from "../targets";
 import { createLogger } from "../logger";
@@ -44,6 +46,7 @@ import { isDirectMessageChannel } from "../dm-utils";
 import { createSession } from "./control-plane-client";
 import { getAuthoritativeSlackSettings, type SlackSettings } from "../slack-settings";
 import { deliverPrompt } from "./prompt-delivery";
+import { markTurnRunning } from "./running-turn-store";
 import { buildThreadSession, storeThreadSession } from "./thread-session-store";
 import {
   normalizeModelSelection,
@@ -119,6 +122,8 @@ export interface StartSessionOptions {
   /** True when the triggering message had no user text, only images. */
   imageOnly?: boolean;
   launchPlan?: SessionLaunchPlan;
+  /** True when the request used `!ask`: the thread answers read-only. */
+  askMode?: boolean;
   launchSettings?: SlackLaunchSettings;
   traceId?: string;
 }
@@ -126,6 +131,8 @@ export interface StartSessionOptions {
 /** What the session was actually created with, for the acknowledgement. */
 export interface StartSessionResult {
   sessionId: string;
+  /** The launch prompt's message, which is what the session is running. */
+  messageId: string;
   sessionDefaults: ModelSelection;
   /** True when those are not the user's App Home preferences. */
   differsFromUserDefaults: boolean;
@@ -150,6 +157,7 @@ export async function startSessionAndSendPrompt(
     contextImages,
     imageOnly,
     launchPlan,
+    askMode = false,
     launchSettings: providedLaunchSettings,
     traceId,
   } = options;
@@ -331,6 +339,7 @@ export async function startSessionAndSendPrompt(
     repoFullName: targetLabel(target),
     model,
     reasoningEffort,
+    ...(askMode ? { askMode } : {}),
   };
   const channelContext = channelName ? formatChannelContext(channelName, channelDescription) : "";
   const threadContext = previousMessages ? formatThreadContext(previousMessages) : "";
@@ -340,7 +349,7 @@ export async function startSessionAndSendPrompt(
   }
   const delivery = await deliverPrompt(env, {
     sessionId: session.sessionId,
-    content,
+    content: maybeAskModeInstruction(askMode, content),
     authorId: `slack:${actor.userId}`,
     attachments: preparedImages,
     imageOnly: Boolean(imageOnly),
@@ -371,9 +380,22 @@ export async function startSessionAndSendPrompt(
     env,
     channel,
     threadTs,
-    buildThreadSession(session.sessionId, target, model, reasoningEffort, messageTs, teamId)
+    buildThreadSession(
+      session.sessionId,
+      target,
+      model,
+      reasoningEffort,
+      messageTs,
+      teamId,
+      askMode
+    )
   );
-  return { sessionId: session.sessionId, sessionDefaults, differsFromUserDefaults };
+  return {
+    sessionId: session.sessionId,
+    messageId: delivery.data.messageId,
+    sessionDefaults,
+    differsFromUserDefaults,
+  };
 }
 
 /**
@@ -400,9 +422,51 @@ export async function announceLaunchedSession(
     webAppUrl: env.WEB_APP_URL,
     sessionDefaultsNotice: formatSessionDefaultsNotice(session),
     soloThreadHint,
+    running: true,
   });
-  await updateMessage(env.SLACK_BOT_TOKEN, channel, ackTs, launched.text, {
-    blocks: launched.blocks,
+  // Marked before the message offers Stop, so a click always finds the turn.
+  // A turn that already finished (its completion beat this) offers no Stop.
+  const marked = await markTurnRunning(env, channel, threadTs, {
+    sessionId: session.sessionId,
+    messageId: session.messageId,
+    ack: { ts: ackTs, blocks: launched.blocks },
+  }).catch((error: unknown) => {
+    log.warn("running_turn.mark_failed", {
+      trace_id: traceId,
+      channel,
+      thread_ts: threadTs,
+      session_id: session.sessionId,
+      error: error instanceof Error ? error : new Error(String(error)),
+    });
+    return true;
+  });
+  const shown = marked ? launched : buildSettledWorkingMessage(launched.blocks);
+  await updateMessage(env.SLACK_BOT_TOKEN, channel, ackTs, shown.text, {
+    blocks: shown.blocks,
   });
   scheduleStartingStatus(scheduleBackground, env, channel, threadTs, traceId);
+}
+
+/**
+ * A launch whose acknowledgement could not be posted still has a running
+ * turn: record it without a Stop button so a `stop` reply can stop it.
+ */
+export async function markLaunchedSessionRunning(
+  env: Env,
+  launch: { channel: string; threadTs: string; session: StartSessionResult },
+  traceId?: string
+): Promise<void> {
+  const { channel, threadTs, session } = launch;
+  await markTurnRunning(env, channel, threadTs, {
+    sessionId: session.sessionId,
+    messageId: session.messageId,
+  }).catch((error: unknown) =>
+    log.warn("running_turn.mark_failed", {
+      trace_id: traceId,
+      channel,
+      thread_ts: threadTs,
+      session_id: session.sessionId,
+      error: error instanceof Error ? error : new Error(String(error)),
+    })
+  );
 }
