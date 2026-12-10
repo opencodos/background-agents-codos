@@ -358,6 +358,27 @@ export async function handleCreateSession(
     }
   }
 
+  if (spawnSource === "slack-bot") {
+    const slackSettings = await new IntegrationSettingsStore(ctx.db).getGlobal("slack");
+    if (slackSettings?.defaults?.requireLinkedGitHub === true) {
+      const hasLinkedGitHub = githubDeployment
+        ? scmUserId !== undefined
+        : resolvedUserId !== null &&
+          (await userStore.getIdentitiesForUser(resolvedUserId)).some(
+            (identity) => identity.provider === "github"
+          );
+      if (!hasLinkedGitHub) {
+        return json(
+          {
+            error: "A linked GitHub account is required to create sessions from Slack.",
+            code: "github_provider_required",
+          },
+          403
+        );
+      }
+    }
+  }
+
   // Validate harness, model and reasoning effort once for both DO init and D1 index
   const harness = getValidHarnessOrDefault(body.harness);
   const providerConnections = await getProviderConnections(ctx.db, env);

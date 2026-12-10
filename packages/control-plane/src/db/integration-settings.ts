@@ -864,6 +864,7 @@ export class IntegrationSettingsStore {
             "unboundChannels",
             "sessionCard",
             "sessionCardEmoji",
+            "requireLinkedGitHub",
             "routingRules",
             "sessionInstructions",
             "classificationModel",
@@ -894,6 +895,13 @@ export class IntegrationSettingsStore {
           `sessionCardEmoji is invalid: ${emoji.error.issues[0]?.message ?? "bad value"}`
         );
       }
+    }
+
+    if (
+      settings.requireLinkedGitHub !== undefined &&
+      typeof settings.requireLinkedGitHub !== "boolean"
+    ) {
+      throw new IntegrationSettingsValidationError("requireLinkedGitHub must be a boolean");
     }
 
     this.validateAgentSelection(settings, level);
