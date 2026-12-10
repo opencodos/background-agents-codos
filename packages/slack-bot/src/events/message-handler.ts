@@ -51,6 +51,7 @@ import { checkPublicationAccess } from "../sessions/control-plane-client";
 import { resolveEnrolledSlackActor } from "../sessions/enrolled-actor";
 import {
   announceLaunchedSession,
+  markLaunchedSessionRunning,
   loadAuthoritativeSlackLaunchSettings,
   startSessionAndSendPrompt,
   type SlackLaunchSettings,
@@ -643,6 +644,12 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       env,
       { channel, threadTs: threadKey, ackTs, ownerUserId: user, session: sessionResult },
       scheduleBackground,
+      traceId
+    );
+  } else {
+    await markLaunchedSessionRunning(
+      env,
+      { channel, threadTs: threadKey, session: sessionResult },
       traceId
     );
   }
