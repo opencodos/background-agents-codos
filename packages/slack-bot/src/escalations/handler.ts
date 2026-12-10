@@ -1,0 +1,252 @@
+import { getUserInfo, openView, postEphemeral, updateMessage } from "@open-inspect/shared/slack";
+import { createLogger } from "../logger";
+import type { BackgroundTaskScheduler, Env, SlackInteractionPayload } from "../types";
+import {
+  ANSWER_BLOCK_ID,
+  ANSWER_CALLBACK,
+  ANSWER_INPUT_ID,
+  MIN_DECISION_CHARS,
+  decisionComment,
+  decisionText,
+  dispositionFor,
+  escalationActionOf,
+  parseButtonValue,
+  type ButtonValue,
+  type EscalationAction,
+} from "./core";
+import { applyDisposition, commentOnIssue, findLinearUser, readIssue, standing } from "./linear";
+
+const log = createLogger("escalations");
+
+const VERBS: Record<EscalationAction, string> = {
+  approve: "Approved",
+  answer: "Answered",
+  close: "Closed",
+};
+
+/** The buttons are inert until the fleet's Linear credentials are set. */
+export function escalationsEnabled(env: Env): boolean {
+  return Boolean(env.FLEET_LINEAR_API_KEY && env.FLEET_LINEAR_APP_TOKEN);
+}
+
+interface Click {
+  action: EscalationAction;
+  value: ButtonValue;
+  userId: string;
+  channel: string;
+  ts: string;
+  /** The message's blocks without its buttons, to keep the question on screen after the decision. */
+  settledBlocks: Record<string, unknown>[];
+  answer?: string;
+}
+
+const messageKey = (channel: string, ts: string) => `esc:msg:${channel}:${ts}`;
+
+function settled(blocks: Record<string, unknown>[] | undefined) {
+  return (blocks ?? []).filter((block) => block.type !== "actions");
+}
+
+/**
+ * Handle an escalation button click or modal submission. Returns the body to answer Slack with, or null
+ * when the interaction is not an escalation one (or the buttons are not enabled), so the caller carries on.
+ */
+export async function handleEscalationInteraction(
+  payload: SlackInteractionPayload,
+  env: Env,
+  token: string,
+  schedule: BackgroundTaskScheduler
+): Promise<Record<string, unknown> | null> {
+  if (!escalationsEnabled(env)) return null;
+
+  if (payload.type === "view_submission" && payload.view?.callback_id === ANSWER_CALLBACK) {
+    const text =
+      payload.view.state?.values?.[ANSWER_BLOCK_ID]?.[ANSWER_INPUT_ID]?.value?.trim() ?? "";
+    if (text.length < MIN_DECISION_CHARS) {
+      return {
+        response_action: "errors",
+        errors: {
+          [ANSWER_BLOCK_ID]: `Say what you decide, in at least ${MIN_DECISION_CHARS} characters. A bare "yes" clears nothing.`,
+        },
+      };
+    }
+    const meta = parseMetadata(payload.view.private_metadata);
+    const userId = payload.user?.id;
+    if (meta && userId) {
+      schedule(
+        (async () => {
+          const blocks = await env.SLACK_KV.get(messageKey(meta.channel, meta.ts), "json");
+          await decide(env, token, {
+            action: "answer",
+            value: meta.value,
+            userId,
+            channel: meta.channel,
+            ts: meta.ts,
+            settledBlocks: (blocks as Record<string, unknown>[] | null) ?? [],
+            answer: text,
+          });
+        })().catch(logFailure)
+      );
+    }
+    return {};
+  }
+
+  if (payload.type !== "block_actions") return null;
+  const action = escalationActionOf(payload.actions?.[0]?.action_id);
+  if (!action) return null;
+  const value = parseButtonValue(payload.actions?.[0]?.value);
+  const userId = payload.user?.id;
+  const channel = payload.channel?.id;
+  const ts = payload.message?.ts;
+  if (value && userId && channel && ts) {
+    const click: Click = {
+      action,
+      value,
+      userId,
+      channel,
+      ts,
+      settledBlocks: settled(payload.message?.blocks),
+    };
+    schedule(
+      (action === "answer"
+        ? openAnswerModal(env, token, click, payload.trigger_id)
+        : decide(env, token, click)
+      ).catch(logFailure)
+    );
+  }
+  return { ok: true };
+}
+
+function logFailure(error: unknown) {
+  log.error("escalations.failed", {
+    error: error instanceof Error ? error : new Error(String(error)),
+  });
+}
+
+function parseMetadata(raw: string | undefined) {
+  try {
+    const meta = JSON.parse(raw ?? "") as { value: ButtonValue; channel: string; ts: string };
+    return meta.value?.i && meta.channel && meta.ts ? meta : null;
+  } catch {
+    return null;
+  }
+}
+
+const REASONS = {
+  gone: "That ticket no longer exists.",
+  not_escalated: "Already handled: the ticket is no longer escalated.",
+  changed: "The escalation changed since this message. Open the ticket for the new question.",
+  answered: "Already handled: someone has already answered it in Linear.",
+} as const;
+
+/** Slack user to Linear user: the clicker's Slack email must match an active Linear user. */
+async function authorize(env: Env, token: string, click: Click) {
+  const info = await getUserInfo(token, click.userId);
+  const email = info.ok ? info.user.profile?.email : undefined;
+  const person = email ? await findLinearUser(env, email.toLowerCase()) : null;
+  if (!person) {
+    await tell(
+      token,
+      click,
+      "Only people with an active Linear account under their Slack email can decide this."
+    );
+  }
+  return person;
+}
+
+const tell = (token: string, click: Click, text: string) =>
+  postEphemeral(token, click.channel, click.userId, text);
+
+async function openAnswerModal(
+  env: Env,
+  token: string,
+  click: Click,
+  triggerId: string | undefined
+) {
+  if (!triggerId) return;
+  const [person, issue] = await Promise.all([
+    authorize(env, token, click),
+    readIssue(env, click.value.i),
+  ]);
+  if (!person) return;
+  const state = await standing(issue, click.value.h);
+  if (!state.ok) {
+    await tell(token, click, REASONS[state.reason]);
+    return;
+  }
+  await env.SLACK_KV.put(messageKey(click.channel, click.ts), JSON.stringify(click.settledBlocks), {
+    expirationTtl: 3600,
+  });
+  await openView(token, triggerId, {
+    type: "modal",
+    callback_id: ANSWER_CALLBACK,
+    private_metadata: JSON.stringify({ value: click.value, channel: click.channel, ts: click.ts }),
+    title: { type: "plain_text", text: "Answer differently" },
+    submit: { type: "plain_text", text: "Send to triage" },
+    blocks: [
+      {
+        type: "input",
+        block_id: ANSWER_BLOCK_ID,
+        label: { type: "plain_text", text: `Your decision on ${click.value.i}` },
+        element: { type: "plain_text_input", action_id: ANSWER_INPUT_ID, multiline: true },
+      },
+    ],
+  });
+}
+
+const today = () => new Date().toISOString().slice(0, 10);
+
+/** Check, write the decision comment, then the one issueUpdate, then settle the message. Idempotent. */
+export async function decide(env: Env, token: string, click: Click): Promise<void> {
+  const person = await authorize(env, token, click);
+  if (!person) return;
+  const state = await standing(await readIssue(env, click.value.i), click.value.h);
+  if (!state.ok) {
+    await tell(token, click, REASONS[state.reason]);
+    return;
+  }
+  if (click.action === "approve" && !state.recommendation) {
+    await tell(
+      token,
+      click,
+      "This escalation has no recommendation to approve. Answer differently or open the ticket."
+    );
+    return;
+  }
+
+  // Best-effort guard against a double click or a Slack retry; the re-read above is the real one.
+  const lock = `esc:lock:${state.issue.id}`;
+  if (await env.SLACK_KV.get(lock)) {
+    await tell(token, click, "Already being handled.");
+    return;
+  }
+  await env.SLACK_KV.put(lock, click.userId, { expirationTtl: 300 });
+
+  try {
+    const body = decisionComment(
+      person.name,
+      today(),
+      decisionText(click.action, state.recommendation, click.answer ?? "")
+    );
+    // A retry after a half-finished write finds its own comment and only finishes the update.
+    if (!state.comments.some((c) => c.body === body)) {
+      await commentOnIssue(env, state.issue.id, body);
+    }
+    await applyDisposition(env, state.issue, dispositionFor(click.action, state.hasSizing));
+  } catch (error) {
+    await env.SLACK_KV.delete(lock);
+    await tell(
+      token,
+      click,
+      "Linear refused the write. Nothing was settled; try again or use Linear."
+    );
+    throw error;
+  }
+
+  const summary = `${VERBS[click.action]} by <@${click.userId}>: <${state.issue.url}|${state.issue.identifier}>`;
+  await updateMessage(token, click.channel, click.ts, summary, {
+    blocks: [
+      ...click.settledBlocks,
+      { type: "context", elements: [{ type: "mrkdwn", text: summary }] },
+    ],
+  });
+}
