@@ -51,7 +51,10 @@ the command only triggers the review: none of the comment's text is passed to th
 whose text starts with anything else is not a command: with a mention, it is an ordinary `@mention`
 request; without one, the bot ignores it. The webhook App's own review command is honoured, so an
 automation that pushes a fix as the App can ask for the fresh review its push needs; the App's login
-must still pass the trigger-user gate, as for auto-review of its own PRs.
+must still pass the trigger-user gate, as for auto-review of its own PRs. An App that is not
+enrolled runs it as the dedicated repository review (see
+[Bot enrollment](../AUTH.md#bot-enrollment)), which still refuses a PR linked to a team-owned
+session.
 
 ---
 
