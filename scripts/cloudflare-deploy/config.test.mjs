@@ -161,8 +161,12 @@ test("the Slack bot's SESSION_CARD binding ships with its migration", () => {
   const slack = worker(plan({}), "slack-bot").wrangler;
   assert.deepEqual(slack.durable_objects.bindings, [
     { name: "SESSION_CARD", class_name: "SessionCardDO" },
+    { name: "ESCALATION_LOCK", class_name: "EscalationLockDO" },
   ]);
-  assert.deepEqual(slack.migrations, [{ tag: "v1", new_sqlite_classes: ["SessionCardDO"] }]);
+  assert.deepEqual(slack.migrations, [
+    { tag: "v1", new_sqlite_classes: ["SessionCardDO"] },
+    { tag: "v2-escalation-lock", new_sqlite_classes: ["EscalationLockDO"] },
+  ]);
 });
 
 // ---------------------------------------------------------------------------
@@ -585,9 +589,11 @@ test("deploy.env.example documents every setting", async () => {
 test("the slack-bot Worker ships the escalation lock and its optional secrets", () => {
   const unset = worker(plan(), "slack-bot");
   assert.deepEqual(unset.wrangler.durable_objects.bindings, [
+    { name: "SESSION_CARD", class_name: "SessionCardDO" },
     { name: "ESCALATION_LOCK", class_name: "EscalationLockDO" },
   ]);
   assert.deepEqual(unset.wrangler.migrations, [
+    { tag: "v1", new_sqlite_classes: ["SessionCardDO"] },
     { tag: "v2-escalation-lock", new_sqlite_classes: ["EscalationLockDO"] },
   ]);
   const names = [
