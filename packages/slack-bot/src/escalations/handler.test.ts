@@ -23,6 +23,11 @@ interface World {
   calls: { target: string; body: Record<string, unknown> }[];
   failUpdate: boolean;
   failChatUpdate: boolean;
+  failOpenView: boolean;
+  /** After this many issue reads, the label is gone (someone settled it meanwhile). */
+  settleAfterReads: number | null;
+  tokenRequests: number;
+  issueReads: number;
 }
 
 let world: World;
@@ -49,6 +54,10 @@ function freshWorld(): World {
     calls: [],
     failUpdate: false,
     failChatUpdate: false,
+    failOpenView: false,
+    settleAfterReads: null,
+    tokenRequests: 0,
+    issueReads: 0,
   };
 }
 
@@ -75,7 +84,10 @@ function issue() {
 
 function fakeFetch(input: string | URL | Request, init?: RequestInit) {
   const url = String(input);
-  const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+  const body =
+    init?.body && !url.endsWith("/oauth/token")
+      ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+      : {};
   const json = (value: unknown) =>
     Promise.resolve(new Response(JSON.stringify(value), { status: 200 }));
   if (url.includes("slack.com/api/")) {
@@ -91,11 +103,18 @@ function fakeFetch(input: string | URL | Request, init?: RequestInit) {
         },
       });
     }
+    if (method === "views.open" && world.failOpenView) {
+      return json({ ok: false, error: "expired_trigger_id" });
+    }
     if (method === "chat.update" && world.failChatUpdate) {
       return json({ ok: false, error: "message_not_found" });
     }
     if (method === "chat.postEphemeral") return json({ ok: true, message_ts: "1" });
     return json({ ok: true });
+  }
+  if (url.endsWith("/oauth/token")) {
+    world.tokenRequests += 1;
+    return json({ access_token: "minted-token", token_type: "Bearer", expires_in: 2592000 });
   }
   const query = String(body.query);
   const vars = body.variables as Record<string, string & Record<string, unknown>>;
@@ -104,7 +123,12 @@ function fakeFetch(input: string | URL | Request, init?: RequestInit) {
     const user = world.linearUsers[vars.email];
     return json({ data: { users: { nodes: user ? [user] : [] } } });
   }
-  if (query.includes("issue(id")) return json({ data: { issue: issue() } });
+  if (query.includes("issue(id")) {
+    world.issueReads += 1;
+    if (world.settleAfterReads !== null && world.issueReads > world.settleAfterReads)
+      world.labels = [];
+    return json({ data: { issue: issue() } });
+  }
   if (query.includes("app: { eq: true }")) {
     return json({ data: { users: { nodes: [{ id: `agent:${vars.name}` }] } } });
   }
@@ -216,7 +240,8 @@ beforeEach(() => {
     SLACK_KV: createMockKV(),
     ESCALATION_LOCK: fakeLockNamespace(),
     FLEET_LINEAR_API_KEY: "lin_api_read",
-    FLEET_LINEAR_APP_TOKEN: "app-token",
+    FLEET_LINEAR_CLIENT_ID: "client-id",
+    FLEET_LINEAR_CLIENT_SECRET: "client-secret",
   } as unknown as Env;
   vi.stubGlobal("fetch", vi.fn(fakeFetch));
 });
@@ -224,7 +249,7 @@ afterEach(() => vi.unstubAllGlobals());
 
 describe("escalation buttons", () => {
   it("is inert without the Linear credentials", async () => {
-    env = { ...env, FLEET_LINEAR_APP_TOKEN: undefined } as Env;
+    env = { ...env, FLEET_LINEAR_CLIENT_SECRET: undefined } as Env;
     expect(await click("esc:approve")).toBeNull();
     expect(world.calls).toEqual([]);
   });
@@ -252,7 +277,7 @@ describe("escalation buttons", () => {
     const [comment, update] = writes();
     expect(comment.body).toMatchObject({
       issueId: "issue-uuid",
-      auth: "Bearer app-token",
+      auth: "Bearer minted-token",
       body: `Decision (Ojas Mor, ${TODAY()}, via Slack): ${REC}`,
     });
     expect(update.body.input).toEqual({
@@ -404,5 +429,42 @@ describe("escalation buttons", () => {
     world.calls = [];
     await click("esc:approve");
     expect(writes().map((w) => w.target)).toEqual(["linear:update"]);
+  });
+
+  it("mints the Linear write token from client credentials once and reuses it", async () => {
+    await click("esc:approve");
+    world = { ...freshWorld(), tokenRequests: world.tokenRequests };
+    await click("esc:approve");
+    expect(world.tokenRequests).toBe(1);
+  });
+
+  it("rechecks under the lock: an escalation settled meanwhile is not written", async () => {
+    world.settleAfterReads = 1; // the first read passes, the one under the lock does not
+    await click("esc:approve");
+    expect(writes()).toEqual([]);
+    expect(ephemeral()[0]).toContain("no longer escalated");
+    expect((env.ESCALATION_LOCK as unknown as { held: Set<string> }).held.size).toBe(0);
+  });
+
+  it("resumes another person's recorded decision instead of writing a new one", async () => {
+    world.comments.push({
+      id: "landed",
+      body: "Decision (Kate Lee, 2026-12-08, via Slack): close, not to be built. Not wanted.",
+      createdAt: "2026-12-09T11:00:00Z",
+      user: { id: "slack-app", app: true },
+    });
+    await click("esc:approve");
+    expect(writes().map((w) => w.target)).toEqual(["linear:update"]);
+    expect(writes()[0].body.input).toMatchObject({ stateId: "s-canceled", delegateId: null });
+    expect(ephemeral()[0]).toContain("already recorded by Kate Lee");
+    const settle = world.calls.find((c) => c.target === "chat.update")!;
+    expect(settle.body.text).toContain("Closed by Kate Lee");
+  });
+
+  it("opens the modal before any Linear read, and says so when Slack refuses it", async () => {
+    world.failOpenView = true;
+    await click("esc:answer");
+    expect(world.issueReads).toBe(0);
+    expect(ephemeral().at(-1)).toContain("That took too long, click again");
   });
 });

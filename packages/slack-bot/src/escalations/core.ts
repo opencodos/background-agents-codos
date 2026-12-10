@@ -19,6 +19,8 @@ export const ESCALATION_KIND_MARKER = "\nEscalation kind: ";
 /** A bare "yes" clears no gate: a decision names what it settles. */
 export const MIN_DECISION_CHARS = 15;
 
+const CLOSE_PREFIX = "close, not to be built.";
+
 export type EscalationAction = "approve" | "answer" | "close";
 
 export interface ButtonValue {
@@ -94,5 +96,30 @@ export function dispositionFor(action: EscalationAction, hasSizing: boolean): Di
 export function decisionText(action: EscalationAction, recommendation: string, answer: string) {
   if (action === "approve") return recommendation;
   if (action === "answer") return answer;
-  return `close, not to be built. ${recommendation || "Closed from Slack."}`;
+  return `${CLOSE_PREFIX} ${recommendation || "Closed from Slack."}`;
+}
+
+export interface RecordedDecision {
+  name: string;
+  date: string;
+  action: EscalationAction;
+  text: string;
+}
+
+const RECORDED_DECISION = /^Decision \((.+), (\d{4}-\d{2}-\d{2}), via Slack\): ([\s\S]*)$/;
+
+/** A decision this app already wrote, read back: who, when, and which button it came from. */
+export function parseRecordedDecision(
+  body: string,
+  recommendation: string
+): RecordedDecision | null {
+  const match = RECORDED_DECISION.exec(body);
+  if (!match) return null;
+  const [, name, date, text] = match;
+  const action: EscalationAction = text.startsWith(CLOSE_PREFIX)
+    ? "close"
+    : recommendation && text === recommendation
+      ? "approve"
+      : "answer";
+  return { name, date, action, text };
 }

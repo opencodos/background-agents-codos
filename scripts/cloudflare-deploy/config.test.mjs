@@ -594,7 +594,8 @@ test("the slack-bot Worker ships the escalation lock and its optional secrets", 
     "OPS_SLACK_SIGNING_SECRET",
     "OPS_SLACK_BOT_TOKEN",
     "FLEET_LINEAR_API_KEY",
-    "FLEET_LINEAR_APP_TOKEN",
+    "FLEET_LINEAR_CLIENT_ID",
+    "FLEET_LINEAR_CLIENT_SECRET",
   ];
   const none = secretActions(unset);
   for (const name of names) {

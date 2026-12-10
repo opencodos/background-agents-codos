@@ -45,13 +45,15 @@ export interface Env {
   CONTROL_PLANE_API_KEY?: string;
   SERVICE_AUTH_SECRET?: string; // Per-service sig1 signing secret; also verifies CP callbacks
   LOG_LEVEL?: string;
-  // Fleet escalation buttons (see escalations/). All optional: the buttons are inert unless the two
+  // Fleet escalation buttons (see escalations/). All optional: the buttons are inert unless the
   // FLEET_LINEAR_* secrets are set. The OPS_* pair is for when the Slack app that posts the escalation
   // messages is not this bot's own app.
   OPS_SLACK_SIGNING_SECRET?: string;
   OPS_SLACK_BOT_TOKEN?: string;
   FLEET_LINEAR_API_KEY?: string; // read-only: clicker lookup and issue re-read
-  FLEET_LINEAR_APP_TOKEN?: string; // the one Slack-decisions Linear app (client credentials): writes
+  // The one Slack-decisions Linear app: its client credentials are exchanged at runtime for the write token.
+  FLEET_LINEAR_CLIENT_ID?: string;
+  FLEET_LINEAR_CLIENT_SECRET?: string;
 }
 
 /**

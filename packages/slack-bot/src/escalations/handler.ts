@@ -12,6 +12,7 @@ import {
   dispositionFor,
   escalationActionOf,
   parseButtonValue,
+  parseRecordedDecision,
   type ButtonValue,
   type EscalationAction,
 } from "./core";
@@ -27,7 +28,12 @@ const VERBS: Record<EscalationAction, string> = {
 
 /** The buttons are inert until the fleet's Linear credentials are set. */
 export function escalationsEnabled(env: Env): boolean {
-  return Boolean(env.FLEET_LINEAR_API_KEY && env.FLEET_LINEAR_APP_TOKEN && env.ESCALATION_LOCK);
+  return Boolean(
+    env.FLEET_LINEAR_API_KEY &&
+    env.FLEET_LINEAR_CLIENT_ID &&
+    env.FLEET_LINEAR_CLIENT_SECRET &&
+    env.ESCALATION_LOCK
+  );
 }
 
 interface Click {
@@ -164,21 +170,9 @@ async function openAnswerModal(
   triggerId: string | undefined
 ) {
   if (!triggerId) return;
-  const [person, issue] = await Promise.all([
-    authorize(env, token, click),
-    readIssue(env, click.value.i),
-  ]);
-  if (!person) return;
-  const state = await standing(issue, click.value);
-  if (!state.ok) {
-    await tell(token, click, REASONS[state.reason]);
-    await settleStale(token, click, REASONS[state.reason]);
-    return;
-  }
-  await env.SLACK_KV.put(messageKey(click.channel, click.ts), JSON.stringify(click.settledBlocks), {
-    expirationTtl: 3600,
-  });
-  await openView(token, triggerId, {
+  // Slack's trigger_id lasts three seconds, so the modal opens first; who may decide and whether the
+  // escalation still stands are checked on submission, in decide().
+  const opened = await openView(token, triggerId, {
     type: "modal",
     callback_id: ANSWER_CALLBACK,
     private_metadata: JSON.stringify({ value: click.value, channel: click.channel, ts: click.ts }),
@@ -193,6 +187,13 @@ async function openAnswerModal(
       },
     ],
   });
+  if (!opened.ok) {
+    await tell(token, click, "That took too long, click again.");
+    return;
+  }
+  await env.SLACK_KV.put(messageKey(click.channel, click.ts), JSON.stringify(click.settledBlocks), {
+    expirationTtl: 3600,
+  });
 }
 
 const today = () => new Date().toISOString().slice(0, 10);
@@ -205,44 +206,80 @@ async function settleStale(token: string, click: Click, text: string) {
   if (!res.ok) log.warn("escalations.stale_update_failed", { error: res.error });
 }
 
-/** Check, write the decision comment, then the one issueUpdate, then settle the message. Idempotent. */
+/** Check, take the issue's lock, re-check, write the decision comment then the one issueUpdate, settle the message. */
 export async function decide(env: Env, token: string, click: Click): Promise<void> {
   const person = await authorize(env, token, click);
   if (!person) return;
-  const state = await standing(await readIssue(env, click.value.i), click.value);
-  if (!state.ok) {
-    await tell(token, click, REASONS[state.reason]);
-    await settleStale(token, click, REASONS[state.reason]);
-    return;
-  }
-  if (click.action === "approve" && !state.recommendation) {
-    await tell(
-      token,
-      click,
-      "This escalation has no recommendation to approve. Answer differently or open the ticket."
-    );
-    return;
-  }
+  const stale = async (reason: keyof typeof REASONS) => {
+    await tell(token, click, REASONS[reason]);
+    await settleStale(token, click, REASONS[reason]);
+  };
+  const first = await standing(await readIssue(env, click.value.i), click.value);
+  if (!first.ok) return stale(first.reason);
+  const issueId = first.issue.id;
 
-  if (!(await acquireLock(env, state.issue.id))) {
+  if (!(await acquireLock(env, issueId))) {
     await tell(token, click, "Already being handled.");
     return;
   }
 
   let recorded = false;
+  let outcome: { action: EscalationAction; by: string } | null = null;
   try {
-    const body = decisionComment(
-      person.name,
-      today(),
-      decisionText(click.action, state.recommendation, click.answer ?? "")
-    );
-    // A retry after a half-finished write finds its own comment and only redoes the update.
-    recorded = state.comments.some((c) => c.body === body);
-    if (!recorded) {
-      await commentOnIssue(env, state.issue.id, body);
+    // The first look was taken before the lock: what was decided meanwhile is only visible now.
+    const state = await standing(await readIssue(env, click.value.i), click.value);
+    if (!state.ok) return await stale(state.reason);
+
+    const existing = state.comments
+      .map((c) => parseRecordedDecision(c.body, state.recommendation))
+      .find((d) => d !== null);
+    let action = click.action;
+    if (existing) {
+      // A decision of ours is already on the ticket, left by a write that stopped: finish that one.
+      action = existing.action;
       recorded = true;
+      outcome = { action, by: existing.name };
+      await tell(
+        token,
+        click,
+        `A decision was already recorded by ${existing.name} (${existing.date}): ${existing.text.slice(0, 200)}. Finishing its requeue.`
+      );
+    } else {
+      if (action === "approve" && !state.recommendation) {
+        await tell(
+          token,
+          click,
+          "This escalation has no recommendation to approve. Answer differently or open the ticket."
+        );
+        return;
+      }
+      await commentOnIssue(
+        env,
+        state.issue.id,
+        decisionComment(
+          person.name,
+          today(),
+          decisionText(action, state.recommendation, click.answer ?? "")
+        )
+      );
+      recorded = true;
+      outcome = { action, by: `<@${click.userId}>` };
     }
-    await applyDisposition(env, state.issue, dispositionFor(click.action, state.hasSizing));
+    await applyDisposition(env, state.issue, dispositionFor(action, state.hasSizing));
+    const summary = `${VERBS[action]} by ${outcome.by}: <${state.issue.url}|${state.issue.identifier}>`;
+    const res = await updateMessage(token, click.channel, click.ts, summary, {
+      blocks: [
+        ...click.settledBlocks,
+        { type: "context", elements: [{ type: "mrkdwn", text: summary }] },
+      ],
+    });
+    if (!res.ok) {
+      await tell(
+        token,
+        click,
+        `${summary}. The message could not be updated (${res.error}); its buttons stay until someone clicks them again.`
+      );
+    }
   } catch (error) {
     await tell(
       token,
@@ -253,21 +290,6 @@ export async function decide(env: Env, token: string, click: Click): Promise<voi
     );
     throw error;
   } finally {
-    await releaseLock(env, state.issue.id).catch(logFailure);
-  }
-
-  const summary = `${VERBS[click.action]} by <@${click.userId}>: <${state.issue.url}|${state.issue.identifier}>`;
-  const res = await updateMessage(token, click.channel, click.ts, summary, {
-    blocks: [
-      ...click.settledBlocks,
-      { type: "context", elements: [{ type: "mrkdwn", text: summary }] },
-    ],
-  });
-  if (!res.ok) {
-    await tell(
-      token,
-      click,
-      `${summary}. The message could not be updated (${res.error}); its buttons stay until someone clicks them again.`
-    );
+    await releaseLock(env, issueId).catch(logFailure);
   }
 }

@@ -49,11 +49,59 @@ async function gql<T>(authorization: string, query: string, variables: object): 
   return json.data;
 }
 
+const TOKEN_URL = "https://api.linear.app/oauth/token";
+// Same grant and expiry skew as packages/linear-bot (utils/linear-oauth.ts), which is not importable here.
+const TOKEN_SCOPE = "read,write";
+const TOKEN_EXPIRY_SKEW_MS = 5 * 60 * 1000;
+const TOKEN_REQUEST_TIMEOUT_MS = 5_000;
+const TOKEN_CACHE_KEY = "esc:linear-app-token";
+
+/** The Slack-decisions app's access token: cached in KV, re-issued by client_credentials before it expires. */
+async function appToken(env: Env): Promise<string> {
+  const cached = await env.SLACK_KV.get(TOKEN_CACHE_KEY, "json");
+  const hit = cached as { accessToken?: string; expiresAt?: number } | null;
+  if (hit?.accessToken && hit.expiresAt && Date.now() < hit.expiresAt - TOKEN_EXPIRY_SKEW_MS) {
+    return hit.accessToken;
+  }
+  const res = await fetch(TOKEN_URL, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      grant_type: "client_credentials",
+      client_id: env.FLEET_LINEAR_CLIENT_ID ?? "",
+      client_secret: env.FLEET_LINEAR_CLIENT_SECRET ?? "",
+      scope: TOKEN_SCOPE,
+    }),
+    signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
+  });
+  const json = (await res.json().catch(() => null)) as {
+    access_token?: string;
+    token_type?: string;
+    expires_in?: number;
+  } | null;
+  if (
+    !res.ok ||
+    !json?.access_token ||
+    json.token_type?.toLowerCase() !== "bearer" ||
+    !json.expires_in ||
+    json.expires_in * 1000 <= TOKEN_EXPIRY_SKEW_MS
+  ) {
+    throw new Error(`linear client_credentials refused (${res.status})`);
+  }
+  const expiresAt = Date.now() + json.expires_in * 1000;
+  await env.SLACK_KV.put(
+    TOKEN_CACHE_KEY,
+    JSON.stringify({ accessToken: json.access_token, expiresAt }),
+    { expirationTtl: Math.floor(json.expires_in) }
+  );
+  return json.access_token;
+}
+
 // The read-only key (a personal API key goes bare); the app token writes (an OAuth token is a Bearer).
 const read = <T>(env: Env, query: string, variables: object) =>
   gql<T>(env.FLEET_LINEAR_API_KEY ?? "", query, variables);
-const write = <T>(env: Env, query: string, variables: object) =>
-  gql<T>(`Bearer ${env.FLEET_LINEAR_APP_TOKEN ?? ""}`, query, variables);
+const write = async <T>(env: Env, query: string, variables: object) =>
+  gql<T>(`Bearer ${await appToken(env)}`, query, variables);
 
 /** The active, non-app Linear user with this email, or null. */
 export async function findLinearUser(env: Env, email: string): Promise<LinearUser | null> {

@@ -192,12 +192,13 @@ export function readSettings(env) {
     enableSlackBot: bool("ENABLE_SLACK_BOT"),
     slackBotToken: str("SLACK_BOT_TOKEN"),
     slackSigningSecret: str("SLACK_SIGNING_SECRET"),
-    // Fleet escalation buttons (all optional; the feature is inert unless the two FLEET_LINEAR_* are set).
+    // Fleet escalation buttons (all optional; the feature is inert unless FLEET_LINEAR_API_KEY, _CLIENT_ID and _CLIENT_SECRET are set).
     // The OPS_* pair is for when the Slack app that posts the escalations is not the bot's own app.
     opsSlackSigningSecret: str("OPS_SLACK_SIGNING_SECRET"),
     opsSlackBotToken: str("OPS_SLACK_BOT_TOKEN"),
     fleetLinearApiKey: str("FLEET_LINEAR_API_KEY"),
-    fleetLinearAppToken: str("FLEET_LINEAR_APP_TOKEN"),
+    fleetLinearClientId: str("FLEET_LINEAR_CLIENT_ID"),
+    fleetLinearClientSecret: str("FLEET_LINEAR_CLIENT_SECRET"),
     slackBotDefaultModel: str("SLACK_BOT_DEFAULT_MODEL"),
 
     enableGithubBot: bool("ENABLE_GITHUB_BOT"),
@@ -857,7 +858,8 @@ export function planWorkers(s, resources) {
         OPS_SLACK_SIGNING_SECRET: secret(s.opsSlackSigningSecret),
         OPS_SLACK_BOT_TOKEN: secret(s.opsSlackBotToken),
         FLEET_LINEAR_API_KEY: secret(s.fleetLinearApiKey),
-        FLEET_LINEAR_APP_TOKEN: secret(s.fleetLinearAppToken),
+        FLEET_LINEAR_CLIENT_ID: secret(s.fleetLinearClientId),
+        FLEET_LINEAR_CLIENT_SECRET: secret(s.fleetLinearClientSecret),
         SERVICE_AUTH_SECRET: secret(s.serviceAuthSecretSlackBot, "preserve"),
       },
       retiredSecrets: RETIRED_CLASSIFIER_SECRETS,
