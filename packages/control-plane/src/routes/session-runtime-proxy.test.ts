@@ -598,7 +598,7 @@ describe("session runtime proxy routes", () => {
               participantUserId: "slack:U0123",
             },
           }
-        : { kind: "service", service: "slack-bot" };
+        : { kind: "service", service: "slack-bot", actor: null };
     const stop = () =>
       new Request("https://test.local/sessions/session-1/stop?channel=slack%3AC123", {
         method: "POST",

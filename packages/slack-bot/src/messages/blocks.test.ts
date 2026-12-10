@@ -11,8 +11,7 @@ const session = { sessionId: "session-1", webAppUrl: "https://app.test" };
 
 function buttons(message: { blocks: Array<Record<string, unknown>> }) {
   const actions = message.blocks.find((block) => block.type === "actions") as
-    | { elements: Array<{ action_id: string; value?: string }> }
-    | undefined;
+    { elements: Array<{ action_id: string; value?: string }> } | undefined;
   return actions?.elements ?? [];
 }
 
