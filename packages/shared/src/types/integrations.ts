@@ -624,6 +624,8 @@ export const slackGlobalSettingsSchema = slackRepoSettingsSchema.extend({
   sessionCard: z.boolean().optional(),
   /** Emoji names the session card and its state reaction use (global-only). */
   sessionCardEmoji: sessionCardEmojiSchema.optional(),
+  /** Require Slack users to have a linked GitHub identity before creating a session (global-only). */
+  requireLinkedGitHub: z.boolean().optional(),
   /** Workspace-wide keyword-to-target routing rules (global-only, like mentionsPolicy). */
   routingRules: z.array(slackRoutingRuleSchema.strict()).optional(),
   /** Custom instructions appended to the first prompt of every Slack-initiated session. */

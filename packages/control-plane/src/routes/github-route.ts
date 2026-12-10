@@ -4,6 +4,7 @@ import { SessionPullRequestStore } from "../db/session-pull-request-store";
 import { UserStore } from "../db/user-store";
 import { TeamStore } from "../db/teams";
 import { TeamRepositoryGrantStore } from "../db/team-repository-grants";
+import { TeamSettingsStore } from "../db/team-settings";
 import { admit, dispatch } from "../routing/admit";
 import type { ControlPlaneHonoEnv } from "../routing/hono-env";
 import type { Env } from "../types";
@@ -84,7 +85,14 @@ async function handleGitHubRoute(
   if (pullNumber !== undefined) {
     // This routing hint grants no session access, including for private PR sessions.
     const linked = await findLinkedGitHubReviewTeam(ctx.db, repositoryId, pullNumber);
-    if (linked) return json({ teamId: linked.team_id, via: "pull_request_session" });
+    // A workspace-owned PR session keeps its follow-ups at workspace level unless the workspace
+    // requires a team on create; that route could never start a session, so use the sender's.
+    if (
+      linked &&
+      (linked.team_id !== null || !(await new TeamSettingsStore(ctx.db).get()).requireTeamOnCreate)
+    ) {
+      return json({ teamId: linked.team_id, via: "pull_request_session" });
+    }
   }
   if (!sender) return json(WORKSPACE_ROUTE);
 
