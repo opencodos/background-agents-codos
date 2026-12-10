@@ -33,7 +33,7 @@ import { fetchInteractiveThreadContext } from "../interactive-thread-context";
 import {
   buildWorkingMessage,
   formatHarnessModelRefusal,
-  formatStoppedNotice,
+  formatStopRequestedNotice,
   scheduleStartingStatus,
 } from "../messages/blocks";
 import {
@@ -103,6 +103,8 @@ interface IncomingMessageContent {
   inlineFlagError?: string;
   /** Images attached to the Slack message, normalized at event ingress. */
   images: SlackImageAttachment[];
+  /** The message with only mentions removed, which is what a `stop` reply is matched against. */
+  mentionFreeText: string;
   /** Quoted bodies, provenance, and files recovered from explicit Slack shares. */
   forwarded: ForwardedMessages;
 }
@@ -120,6 +122,7 @@ function parseMessageEventContent(
   const forwarded = collectForwardedMessages(event.attachments);
   return {
     text: parsedFlags.ok ? parsedFlags.text : "",
+    mentionFreeText: stripMentions(event.text),
     images: toImageAttachments([...(event.files ?? []), ...forwarded.files], traceId),
     forwarded,
     inlinePromptOptions: parsedFlags.ok ? parsedFlags.options : EMPTY_INLINE_PROMPT_OPTIONS,
@@ -209,13 +212,13 @@ async function resolveThreadSessionAdmission(
   return { kind: "followUp", session, threadTs };
 }
 
-/** A reply that is only the word `stop`, after mentions and flags are removed. */
+/** A reply that is only the word `stop`, once the bot mention is removed (flags are not). */
 function isStopKeyword(content: IncomingMessageContent): boolean {
   return (
     !content.inlineFlagError &&
     content.images.length === 0 &&
     !content.forwarded.hasBody &&
-    content.text.trim().toLowerCase() === "stop"
+    content.mentionFreeText.toLowerCase() === "stop"
   );
 }
 
@@ -232,7 +235,7 @@ async function stopFromKeyword(params: IncomingMessageParams, threadTs: string):
       thread_ts: threadTs,
     });
   } else {
-    await postMessage(env.SLACK_BOT_TOKEN, channel, formatStoppedNotice(user), {
+    await postMessage(env.SLACK_BOT_TOKEN, channel, formatStopRequestedNotice(user), {
       thread_ts: threadTs,
     });
   }
@@ -728,6 +731,7 @@ export async function handleAppMention(
   const images = toImageAttachments([...details.files, ...forwarded.files], traceId);
   const content: IncomingMessageContent = {
     text: messageText,
+    mentionFreeText: stripMentions(event.text),
     images,
     forwarded,
     inlinePromptOptions: parsedFlags.ok ? parsedFlags.options : EMPTY_INLINE_PROMPT_OPTIONS,
