@@ -2,6 +2,15 @@
 
 New features, integrations, and notable improvements to Open-Inspect — newest first.
 
+## December 11, 2026
+
+**GPT-6.3 Astra and model catalog sync.** Adds `openai/gpt-6.3-astra`, `opencode/amazon-ergo-1.0`,
+and `opencode/qwen3.8-omni-flash` to the model catalog, and removes deprecated models:
+`kimi-code-plan-global/k3` and `kimi-code-plan-global/k3-256k` (mapped to
+`kimi-code-plan-global/kimi-for-coding`), `opencode/minimax-m2.5` (mapped to `opencode/minimax-m3`),
+`opencode/gemini-4-argon` (mapped to `opencode/gemini-4-carbon`), and `opencode-go/gemini-4-argon`
+(falls back to the deployment default, as no other Gemini model is available on OpenCode Go).
+
 ## December 10, 2026
 
 **Review commands with a footer, and from the bot itself.** A review command followed by a
