@@ -4,7 +4,7 @@ description: Automatic pull request reviews, @mention actions, PR Feedback Autof
 audience: team-owner
 owner: integrations
 status: published
-lastReviewed: "2026-10-31"
+lastReviewed: "2026-12-17"
 relatedCode:
   - docs/integrations/GITHUB.md
   - packages/shared/src/types/integrations.ts
@@ -193,6 +193,16 @@ A review or PR comment is queued only when all of the following hold:
   repository.
 </Callout>
 
+### Third-party review bot logins
+
+Autofix compares the review author's login exactly, ignoring case, with the entries in **Exact third-party review bots**. Enter the login the GitHub REST API returns as `review.user.login`, including the `[bot]` suffix. The display name shown on GitHub, or in a webhook payload (for example `Copilot`), does not match.
+
+The form lists well-known review bots, including GitHub Copilot code review, CodeRabbit, and Qodo Code Review, with their exact logins and offers a one-click **Add** button for each. For any other bot, read its login from a pull request it has reviewed:
+
+```bash
+gh api repos/OWNER/REPO/pulls/N/reviews --jq '.[].user.login'
+```
+
 ### How a resumed turn looks
 
 In the session timeline the follow-up is labelled **Resumed by PR feedback**, with the kind (**PR comment** or **Review**), the author type (**Human** or **Bot**), and an **Open feedback** link to GitHub. The feedback itself is shown as a card. The prompt the agent receives is:
@@ -300,6 +310,14 @@ Setup, rotation, and limitations are covered in [Source control](/configure/sour
     feedback kind is enabled, and the author is allowed (write access for humans, an exact allowlist
     entry for bots). A comment that mentions the bot starts a fresh session instead. Check the
     attempt limit if the PR has had many rounds.
+
+</Accordion>
+  <Accordion title="Autofix ignores reviews, or webhooks never arrive">
+    Run **Check App configuration** in Settings › Integrations › GitHub. It compares the
+    App's installation with the events and permissions your enabled features need and lists what is
+    missing. Without the **Pull request reviews** event, GitHub sends no review webhook, so Autofix
+    never sees reviews such as Copilot's. Third-party review bot entries must equal the login
+    GitHub's REST API reports, which ends in `[bot]`, such as `copilot-pull-request-reviewer[bot]`.
 
 </Accordion>
   <Accordion title="The wrong model or instructions were used">
