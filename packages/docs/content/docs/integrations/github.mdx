@@ -4,7 +4,7 @@ description: Automatic pull request reviews, @mention actions, PR Feedback Autof
 audience: team-owner
 owner: integrations
 status: published
-lastReviewed: "2026-10-31"
+lastReviewed: "2026-12-17"
 relatedCode:
   - docs/integrations/GITHUB.md
   - packages/shared/src/types/integrations.ts
@@ -193,6 +193,16 @@ A review or PR comment is queued only when all of the following hold:
   repository.
 </Callout>
 
+### Third-party review bot logins
+
+Autofix compares the review author's login exactly, ignoring case, with the entries in **Exact third-party review bots**. Enter the login the GitHub REST API returns as `review.user.login`, including the `[bot]` suffix. The display name shown on GitHub, or in a webhook payload (for example `Copilot`), does not match.
+
+The form lists well-known review bots, including GitHub Copilot code review, CodeRabbit, and Qodo Code Review, with their exact logins and offers a one-click **Add** button for each. For any other bot, read its login from a pull request it has reviewed:
+
+```bash
+gh api repos/OWNER/REPO/pulls/N/reviews --jq '.[].user.login'
+```
+
 ### How a resumed turn looks
 
 In the session timeline the follow-up is labelled **Resumed by PR feedback**, with the kind (**PR comment** or **Review**), the author type (**Human** or **Bot**), and an **Open feedback** link to GitHub. The feedback itself is shown as a card. The prompt the agent receives is:
@@ -212,6 +222,8 @@ Answer each review comment in its own thread, not in a summary comment. Find its
 …the review or comment, serialized…
 </github_feedback_data>
 ```
+
+Feedback from one reviewer on the same pull request that queues up back to back while the agent works is [delivered as one turn](/sessions/follow-ups-and-stopping#merged-turns): one copy of these instructions, then every piece of feedback in one `github_feedback_data` array. Feedback from another reviewer, or a prompt queued in between, starts a new turn. Each piece still counts as one attempt against the 24-hour limit, the agent still answers each comment in its own thread, and the turn commits as that reviewer.
 
 The agent works on the PR's branch, pushes when it changes something, and replies on the pull request when there is something to report: validation results, an explanation of why nothing changed, or a question. It does not post status updates for their own sake. Inline review comments are answered in their own threads, and each thread is resolved once its comment is addressed.
 
@@ -300,6 +312,14 @@ Setup, rotation, and limitations are covered in [Source control](/configure/sour
     feedback kind is enabled, and the author is allowed (write access for humans, an exact allowlist
     entry for bots). A comment that mentions the bot starts a fresh session instead. Check the
     attempt limit if the PR has had many rounds.
+
+</Accordion>
+  <Accordion title="Autofix ignores reviews, or webhooks never arrive">
+    Run **Check App configuration** in Settings › Integrations › GitHub. It compares the
+    App's installation with the events and permissions your enabled features need and lists what is
+    missing. Without the **Pull request reviews** event, GitHub sends no review webhook, so Autofix
+    never sees reviews such as Copilot's. Third-party review bot entries must equal the login
+    GitHub's REST API reports, which ends in `[bot]`, such as `copilot-pull-request-reviewer[bot]`.
 
 </Accordion>
   <Accordion title="The wrong model or instructions were used">

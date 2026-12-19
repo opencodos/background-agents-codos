@@ -17,11 +17,16 @@ from .process_output import (
 from .runtime_config import BootMode
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from .repo_config import RepoEntry
 
 FAILURE_OUTPUT_MAX_CHARS = 2000
 _UTF8_MAX_BYTES_PER_CHAR = 4
 _DRAIN_SECONDS = 1.0
+_WITHHELD_OUTPUT = (
+    "(output withheld: an environment variable holds JSON nested too deeply to search for secrets)"
+)
 
 
 class _OutputTail:
@@ -32,7 +37,13 @@ class _OutputTail:
     """
 
     def __init__(self) -> None:
-        self._secrets = hook_output_secret_values()
+        self._secrets: tuple[str, ...] = ()
+        self._withheld = False
+        try:
+            self._secrets = hook_output_secret_values()
+        except RecursionError:
+            # Still drained, so the hook runs as usual; only the report goes without its output.
+            self._withheld = True
         # A secret that reaches into the reported end is then always held whole.
         longest = max((len(secret.encode()) for secret in self._secrets), default=0)
         self._keep_bytes = FAILURE_OUTPUT_MAX_CHARS * _UTF8_MAX_BYTES_PER_CHAR + longest
@@ -55,14 +66,31 @@ class _OutputTail:
 
     async def redacted(self) -> str:
         self.close_writer()
+        if self._withheld:
+            return _WITHHELD_OUTPUT
         # Bounded: a detached child can hold the pipe open.
         await asyncio.to_thread(self._thread.join, _DRAIN_SECONDS)
-        text = self._tail.decode("utf-8", errors="replace").replace("\0", "")
+        text = self._tail.decode("utf-8", errors="replace")
+        # One for one: dropping characters here would move text across the cut below.
+        text = text.replace("\0", " ")
         # Masked at their own length and cut before the masks shrink: shrinking first would pull
         # text from the buffer's start, where a secret may be cut and so unmasked, into the report.
-        for secret in self._secrets:
-            text = text.replace(secret, "\0" * len(secret))
-        return re.sub("\0+", REDACTED_VALUE, text[-FAILURE_OUTPUT_MAX_CHARS:]).strip()
+        masked = _mask(text, self._secrets)[-FAILURE_OUTPUT_MAX_CHARS:]
+        return re.sub("\0+", REDACTED_VALUE, masked).strip()
+
+
+def _mask(text: str, secrets: Sequence[str]) -> str:
+    """Overwrite every secret with NULs, matching all of them in the original text.
+
+    Replacing one at a time would break up a secret that overlaps another and leave its rest.
+    """
+    hidden = bytearray(len(text))
+    for secret in secrets:
+        start = text.find(secret)
+        while start >= 0:
+            hidden[start : start + len(secret)] = b"\1" * len(secret)
+            start = text.find(secret, start + 1)
+    return "".join("\0" if hide else char for char, hide in zip(text, hidden, strict=True))
 
 
 class RepositoryHooks:
