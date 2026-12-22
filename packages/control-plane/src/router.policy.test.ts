@@ -63,11 +63,11 @@ describe("route policy table", () => {
   });
 
   it("publishes the complete canonical route catalog", () => {
-    expect(routes).toHaveLength(281);
+    expect(routes).toHaveLength(282);
 
     const paths = routes.map((route) => route.path);
-    expect(new Set(paths).size).toBe(217);
-    expect(new Set(routes.map((route) => `${route.method}:${route.path}`)).size).toBe(281);
+    expect(new Set(paths).size).toBe(218);
+    expect(new Set(routes.map((route) => `${route.method}:${route.path}`)).size).toBe(282);
     expect(routeFor("POST", "/sessions/session-1/sandbox-bootstrap")).toMatchObject({
       authentication: { kind: "handler-authenticated" },
       supportedScmProviders: "all",
@@ -77,6 +77,30 @@ describe("route policy table", () => {
       supportedScmProviders: "all",
       cacheControl: "private, no-store",
     });
+  });
+
+  it("limits the GitHub App configuration check to integration managers, with no token access", () => {
+    const route = routeFor("POST", "/integration-settings/github/app-configuration/check");
+
+    expect(route).toMatchObject({
+      authentication: { kind: "user-or-service" },
+      authorization: {
+        kind: "active-user",
+        allOf: [{ kind: "permission", permission: "integrations.manage" }],
+        service: { kind: "actor" },
+        auditAllowed: true,
+      },
+      supportedScmProviders: ["github"],
+      cacheControl: "private, no-store",
+    });
+    expect(route).not.toHaveProperty("personalAccessTokens");
+    // No bot may call it without a user to act for.
+    expect(
+      route?.authorization.kind === "active-user" && route.authorization.service.kind === "actor"
+        ? route.authorization.service.actorlessGrants
+        : "not an actor policy"
+    ).toBeUndefined();
+    expect(routeFor("GET", "/integration-settings/github/app-configuration/check")).toBeUndefined();
   });
 
   it("serves the hosted MCP server only to the web app, granting nothing itself", () => {
@@ -414,6 +438,7 @@ describe("route policy table", () => {
     ["GET", "/integration-settings/slack/channels", [{ service: "slack-bot" }]],
     ["GET", "/sessions/session-1/events", [{ service: "slack-bot" }, { service: "linear-bot" }]],
     ["GET", "/sessions/session-1/artifacts", [{ service: "slack-bot" }, { service: "linear-bot" }]],
+    ["GET", "/sessions/session-1/messages", [{ service: "slack-bot", slackPostOnly: true }]],
   ])("declares the exact actorless grants for %s %s", (method, path, expected) => {
     const authorization = routeFor(method, path)?.authorization;
     expect(["active-user", "active-global"]).toContain(authorization?.kind);
@@ -456,6 +481,7 @@ describe("route policy table", () => {
       routeFor("GET", "/integration-settings/slack/channels"),
       routeFor("GET", "/sessions/session-1/events"),
       routeFor("GET", "/sessions/session-1/artifacts"),
+      routeFor("GET", "/sessions/session-1/messages"),
       routeFor("POST", "/sessions/session-1/stop"),
       routeFor("GET", "/sessions/session-1/media/artifact-1"),
     ]);
@@ -1076,6 +1102,7 @@ describe("personal access token reach", () => {
       ["GET", "/sessions/session-1/tunnel-urls"],
       ["GET", "/sessions/session-1/sandbox-access"],
       ["GET", "/integration-settings/slack/watched-channels"],
+      ["POST", "/integration-settings/github/app-configuration/check"],
       ["POST", "/sessions/session-1/pr"],
       ["POST", "/sessions/session-1/attachments"],
       ["POST", "/sessions/session-1/ws-token"],
