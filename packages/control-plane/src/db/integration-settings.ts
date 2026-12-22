@@ -11,7 +11,6 @@ import {
   getIntegrationGlobalSettingsSchema,
   getIntegrationRepoSettingsSchema,
   normalizeRoutingRules,
-  sessionCardEmojiSchema,
   slackRoutingRuleSchema,
   type EnvironmentSettingsIntegrationId,
   type IntegrationId,
@@ -132,6 +131,19 @@ function parseSettings<TSchema extends z.ZodType<object>>(
   return result.data;
 }
 
+/**
+ * Slack defaults the fork's session card stored before the move to agent
+ * sessions. The schemas are strict, so one left in a row would fail every read
+ * of the Slack settings; the next save drops them from the row.
+ */
+const RETIRED_SLACK_DEFAULTS = ["sessionCard", "sessionCardEmoji"];
+
+function dropRetiredSlackDefaults(stored: unknown): void {
+  const defaults = (stored as { defaults?: Record<string, unknown> } | null)?.defaults;
+  if (!defaults || typeof defaults !== "object") return;
+  for (const key of RETIRED_SLACK_DEFAULTS) delete defaults[key];
+}
+
 function parseStoredSettings<TSchema extends z.ZodType<object>>(
   schema: TSchema,
   raw: string,
@@ -143,6 +155,7 @@ function parseStoredSettings<TSchema extends z.ZodType<object>>(
   } catch {
     throw new IntegrationSettingsValidationError(`${description} are invalid: malformed JSON`);
   }
+  dropRetiredSlackDefaults(parsed);
   return parseSettings(schema, parsed, description);
 }
 
@@ -862,8 +875,6 @@ export class IntegrationSettingsStore {
             "providerSelections",
             "mentionsPolicy",
             "unboundChannels",
-            "sessionCard",
-            "sessionCardEmoji",
             "requireLinkedGitHub",
             "routingRules",
             "sessionInstructions",
@@ -882,19 +893,6 @@ export class IntegrationSettingsStore {
       typeof settings.agentNotificationsEnabled !== "boolean"
     ) {
       throw new IntegrationSettingsValidationError("agentNotificationsEnabled must be a boolean");
-    }
-
-    if (settings.sessionCard !== undefined && typeof settings.sessionCard !== "boolean") {
-      throw new IntegrationSettingsValidationError("sessionCard must be a boolean");
-    }
-
-    if (settings.sessionCardEmoji !== undefined) {
-      const emoji = sessionCardEmojiSchema.safeParse(settings.sessionCardEmoji);
-      if (!emoji.success) {
-        throw new IntegrationSettingsValidationError(
-          `sessionCardEmoji is invalid: ${emoji.error.issues[0]?.message ?? "bad value"}`
-        );
-      }
     }
 
     if (

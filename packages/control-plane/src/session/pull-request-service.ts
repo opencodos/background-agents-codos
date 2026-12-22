@@ -1,6 +1,6 @@
 import { generateBranchName } from "@open-inspect/shared/git";
 import type { ScmSettings } from "@open-inspect/shared/types/integrations";
-import { toDisplayStatus, type SessionArtifact } from "@open-inspect/shared/types/artifacts";
+import { toDisplayStatus } from "@open-inspect/shared/types/artifacts";
 import type {
   SessionPullRequestRecord,
   SessionPullRequestStore,
@@ -79,8 +79,6 @@ export type CreatePullRequestResult =
        * reused: the branch was force-pushed and no new PR was created.
        */
       updated: boolean;
-      /** The artifact's update time (ms): the revision Slack orders this pull request's snapshots by. */
-      updatedAt: number;
     }
   | { kind: "error"; status: number; error: string };
 
@@ -170,8 +168,6 @@ export interface PullRequestServiceDeps {
   sessionPullRequests: Pick<SessionPullRequestStore, "upsert">;
   /** Resolves SCM policy for the pull request's target repository. */
   resolveScmSettings: (repo: RepoIdentity) => Promise<ScmSettings>;
-  /** Called with the artifact a healed snapshot changed, after it was broadcast. */
-  onArtifactUpdated?: (artifact: SessionArtifact) => void;
 }
 
 /**
@@ -368,7 +364,6 @@ export class SessionPullRequestService {
           headBranch: sanitizedHeadBranch,
           baseBranch: existingOpenPr.baseBranch,
           updated: true,
-          updatedAt: Date.now(),
         };
       }
 
@@ -446,7 +441,6 @@ export class SessionPullRequestService {
         headBranch: sanitizedHeadBranch,
         baseBranch,
         updated: false,
-        updatedAt: now,
       };
     } catch (error) {
       this.deps.log.error("PR creation failed", {
@@ -651,7 +645,6 @@ export class SessionPullRequestService {
         type: "artifact_updated",
         artifact: applied.updatedArtifact,
       });
-      this.deps.onArtifactUpdated?.(applied.updatedArtifact);
     }
   }
 }

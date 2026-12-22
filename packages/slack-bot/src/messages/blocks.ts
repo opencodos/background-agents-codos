@@ -1,36 +1,84 @@
 import { getHarnessLabel, type HarnessId } from "@open-inspect/shared/harnesses";
 import { getModelDisplayName } from "@open-inspect/shared/models";
 import { escapeMrkdwnText } from "@open-inspect/shared/slack";
-import { setAssistantThreadStatusBestEffort } from "../activity-status";
+import { setAgentSessionStatusBestEffort } from "../activity-status";
 import type { ModelSelection } from "../inline-flags";
+import type { SessionCard } from "../progress/plan";
 import type { BackgroundTaskScheduler, Env } from "../types";
-
-const WORKING_MESSAGE_TEXT = "Starting work...";
-
-/** Action id of the Stop button; its `value` is the session id. */
-export const STOP_SESSION_ACTION_ID = "stop_session";
 
 const SOLO_THREAD_HINT =
   "You can reply without mentioning me while you are the only person in this thread.";
 
-export function scheduleStartingStatus(
+/**
+ * The `processing` status one request shows while it starts a turn. A request
+ * can end before any turn runs (a refusal, a clarification, a failed launch),
+ * and nothing else would then clear the status, so the request clears it.
+ */
+export interface StartingStatus {
+  /** Show `processing`. Slack titles the session with the first line of `title` when this creates it. */
+  show(threadTs: string, title?: string): void;
+  /**
+   * The request ended without starting a turn: take back the status it showed,
+   * if any. `next` is asked first, for a request on an existing session: it
+   * returns `keep` while the session's own turn is running or queued, or
+   * `closed` when the thread was closed to it.
+   */
+  clear(next?: () => Promise<"active" | "closed" | "keep">): void;
+  /**
+   * Settles once every status write so far has landed. A request awaits it
+   * before sending its prompt, so a slow `processing` write can't land after
+   * the turn it announced has already ended and set `active`.
+   */
+  written(): Promise<void>;
+}
+
+export function createStartingStatus(
   scheduleBackground: BackgroundTaskScheduler,
   env: Env,
   channel: string,
-  threadTs: string,
   traceId?: string
-): void {
-  scheduleBackground(
-    setAssistantThreadStatusBestEffort(env, channel, threadTs, "Starting...", {
-      event: "start",
-      traceId,
-    })
-  );
+): StartingStatus {
+  // Each write waits for the one before it, so a clear never lands before the show it undoes.
+  let last: Promise<void> | undefined;
+  let shownThreadTs: string | undefined;
+  const write = (threadTs: string, run: () => Promise<void>) => {
+    const next = (last ?? Promise.resolve()).then(run);
+    last = next;
+    scheduleBackground(next);
+    return threadTs;
+  };
+  return {
+    show(threadTs, title) {
+      shownThreadTs = write(threadTs, () =>
+        setAgentSessionStatusBestEffort(env, channel, threadTs, "processing", {
+          event: "start",
+          traceId,
+          title,
+        })
+      );
+    },
+    clear(next) {
+      const threadTs = shownThreadTs;
+      if (!threadTs) return;
+      shownThreadTs = undefined;
+      write(threadTs, async () => {
+        const status = next ? await next() : "active";
+        if (status === "keep") return;
+        await setAgentSessionStatusBestEffort(env, channel, threadTs, status, {
+          event: "no_turn",
+          traceId,
+        });
+      });
+    },
+    written() {
+      return (last ?? Promise.resolve()).catch(() => undefined);
+    },
+  };
 }
 
 /**
  * Describe a session's model and reasoning when they are not the user's App
- * Home defaults. Returns undefined for the common case so the acknowledgement
+ * Home defaults. Returns undefined for the common case so the session card
  * stays bare unless there is something to report.
  */
 export function formatSessionDefaultsNotice(launch: {
@@ -92,118 +140,26 @@ export function formatSoloThreadEndedNotice(botUserId: string): string {
   return `This thread now has multiple people. From now on, mention <@${botUserId}> to send an instruction to this session.`;
 }
 
-/** The context lines a launch acknowledgement carries beyond its status. */
-export function launchContextLines(options: {
+/**
+ * What the first turn's progress message shows under its plan: the session's
+ * link, and lines for a non-default session or a solo thread, so neither needs
+ * a message of its own.
+ */
+/** The card with the hint that its owner may reply without a mention. */
+export function withSoloThreadHint(card: SessionCard): SessionCard {
+  return { ...card, notices: [...card.notices, SOLO_THREAD_HINT] };
+}
+
+export function buildSessionCard(options: {
+  sessionId: string;
+  webAppUrl?: string;
   sessionDefaultsNotice?: string;
-  soloThreadHint?: boolean;
-}): string[] {
-  return [
-    options.sessionDefaultsNotice,
-    options.soloThreadHint ? SOLO_THREAD_HINT : undefined,
-  ].filter((line) => line !== undefined);
-}
-
-export interface WorkingMessage {
-  /** Also the notification preview and the screen-reader fallback. */
-  text: string;
-  blocks: Array<Record<string, unknown>>;
-}
-
-/**
- * The whole acknowledgement, so `text` and `blocks` cannot drift apart. Slack
- * falls back to `text` wherever Block Kit is not rendered, so anything the
- * blocks say has to be said there too.
- */
-export function buildWorkingMessage(
-  options: {
-    sessionId?: string;
-    webAppUrl?: string;
-    sessionDefaultsNotice?: string;
-    /** The thread is armed as a solo thread, so its owner may reply without a mention. */
-    soloThreadHint?: boolean;
-    /** The session is running, so the message offers Stop next to View Session. */
-    running?: boolean;
-  } = {}
-): WorkingMessage {
-  const contextLines = launchContextLines(options);
-  const blocks: Array<Record<string, unknown>> = [
-    {
-      type: "section",
-      text: {
-        type: "mrkdwn",
-        text: WORKING_MESSAGE_TEXT,
-      },
-    },
-  ];
-  // Context lines on the acknowledgement that is already in the thread, so a
-  // non-default session or a solo thread is visible without a message of its own.
-  for (const line of contextLines) {
-    blocks.push({ type: "context", elements: [{ type: "mrkdwn", text: line }] });
-  }
-  if (options.sessionId && options.webAppUrl) {
-    const elements: Array<Record<string, unknown>> = [
-      {
-        type: "button",
-        text: { type: "plain_text", text: "View Session" },
-        url: `${options.webAppUrl}/session/${options.sessionId}`,
-        action_id: "view_session",
-      },
-    ];
-    if (options.running) {
-      elements.push({
-        type: "button",
-        text: { type: "plain_text", text: "Stop" },
-        style: "danger",
-        value: options.sessionId,
-        action_id: STOP_SESSION_ACTION_ID,
-      });
-    }
-    blocks.push({ type: "actions", elements });
-  }
-  return { text: [WORKING_MESSAGE_TEXT, ...contextLines].join("\n"), blocks };
-}
-
-function isStopButton(element: unknown): boolean {
-  return (
-    typeof element === "object" &&
-    element !== null &&
-    (element as { action_id?: unknown }).action_id === STOP_SESSION_ACTION_ID
-  );
-}
-
-/** The same blocks without the Stop button, dropping an actions block it leaves empty. */
-export function withoutStopButton(
-  blocks: Array<Record<string, unknown>>
-): Array<Record<string, unknown>> {
-  return blocks.flatMap((block) => {
-    if (block.type !== "actions" || !Array.isArray(block.elements)) return [block];
-    const elements = block.elements.filter((element) => !isStopButton(element));
-    return elements.length > 0 ? [{ ...block, elements }] : [];
-  });
-}
-
-/** The working message after its turn ended without a stop: the same content, no Stop button. */
-export function buildSettledWorkingMessage(blocks: Array<Record<string, unknown>>): WorkingMessage {
-  return { text: WORKING_MESSAGE_TEXT, blocks: withoutStopButton(blocks) };
-}
-
-/**
- * The working message once someone asked to stop. The control plane answers a
- * stop before it knows whether anything was running, so this only says it was
- * requested; the Stop button stays until the turn settles.
- */
-export function buildStopRequestedWorkingMessage(
-  blocks: Array<Record<string, unknown>>,
-  requestedByUserId: string
-): WorkingMessage {
-  const notice = `:octagonal_sign: Stop requested by <@${requestedByUserId}>`;
+}): SessionCard {
+  const notices = options.sessionDefaultsNotice ? [options.sessionDefaultsNotice] : [];
   return {
-    text: `${WORKING_MESSAGE_TEXT}\n${notice}`,
-    blocks: [...blocks, { type: "context", elements: [{ type: "mrkdwn", text: notice }] }],
+    ...(options.webAppUrl
+      ? { sessionUrl: `${options.webAppUrl}/session/${options.sessionId}` }
+      : {}),
+    notices,
   };
-}
-
-/** Thread reply acknowledging a stop request. */
-export function formatStopRequestedNotice(requestedByUserId: string): string {
-  return `Stop requested by <@${requestedByUserId}>.`;
 }

@@ -4,11 +4,7 @@
 
 import { postEphemeral, postMessage } from "@open-inspect/shared/slack";
 import { TOKEN_VALIDITY_MS, verifyCallbackFromControlPlane } from "@open-inspect/shared/auth";
-import {
-  SLACK_ACTIVITY_REFRESH_KIND,
-  SLACK_PR_STATE_KIND,
-  slackPullRequestSnapshotSchema,
-} from "@open-inspect/shared/types/session-api";
+import { SLACK_ACTIVITY_REFRESH_KIND } from "@open-inspect/shared/types/session-api";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
@@ -16,8 +12,6 @@ import {
   isCompletionPosted,
   markCompletionEnqueued,
 } from "./completion/delivery-ledger";
-import { handlePullRequestState } from "./card/pr-state";
-import { noteCardStep } from "./card/update";
 import { createSlackCompletionJob, type SlackCompletionJob } from "./completion/job";
 import { createLogger } from "./logger";
 import type { Env } from "./types";
@@ -29,11 +23,8 @@ import {
   markThreadClosureNoticeSent,
   THREAD_CLOSED_MESSAGE,
 } from "./sessions/thread-session-store";
-import {
-  ASSISTANT_WORKING_STATUS,
-  formatToolStatus,
-  setAssistantThreadStatusBestEffort,
-} from "./activity-status";
+import { setAgentSessionStatusBestEffort } from "./activity-status";
+import { updateTurnProgress } from "./progress/progress-message";
 
 const log = createLogger("callback");
 
@@ -58,7 +49,6 @@ const slackCallbackContextSchema = z.looseObject({
   reasoningEffort: z.string().optional(),
   reactionMessageTs: z.string().optional(),
   askMode: z.boolean().optional(),
-  sessionCard: z.literal(true).optional(),
   /** Present when the control plane owns this thread as an automation. */
   automationId: z.string().optional(),
 });
@@ -75,6 +65,8 @@ const completionCallbackSchema = z.looseObject({
 
 const toolCallCallbackSchema = z.looseObject({
   sessionId: z.string(),
+  /** The turn the call belongs to; older control planes omit it and get no progress message. */
+  messageId: z.string().min(1).optional(),
   tool: z.string(),
   args: z.record(z.string(), z.unknown()),
   callId: z.string(),
@@ -92,15 +84,6 @@ const activityCallbackSchema = z.looseObject({
   kind: z.literal(SLACK_ACTIVITY_REFRESH_KIND),
   sessionId: z.string(),
   messageId: z.string(),
-  timestamp: z.number(),
-  signature: z.string(),
-  context: slackCallbackContextSchema,
-});
-
-const prStateCallbackSchema = z.looseObject({
-  kind: z.literal(SLACK_PR_STATE_KIND),
-  sessionId: z.string().min(1),
-  pullRequest: slackPullRequestSnapshotSchema,
   timestamp: z.number(),
   signature: z.string(),
   context: slackCallbackContextSchema,
@@ -294,6 +277,11 @@ callbacksRouter.post("/thread_closed", async (c) => {
     await closeThreadSession(c.env, channel, threadTs, valid.sessionId);
     const mapping = await lookupThreadSession(c.env, channel, threadTs);
     if (mapping && mapping.sessionId !== valid.sessionId) return c.json({ ok: true });
+    await setAgentSessionStatusBestEffort(c.env, channel, threadTs, "closed", {
+      event: "closed",
+      traceId,
+      sessionId: valid.sessionId,
+    });
     if (await isThreadClosureNoticeSent(c.env, channel, threadTs, valid.sessionId)) {
       return c.json({ ok: true });
     }
@@ -361,7 +349,6 @@ callbacksRouter.post("/complete", async (c) => {
       channel: valid.context.channel,
       threadTs: valid.context.threadTs,
       reactionMessageTs: valid.context.reactionMessageTs,
-      sessionCard: valid.context.sessionCard,
       context: {
         repoFullName: valid.context.repoFullName,
         model: valid.context.model,
@@ -419,15 +406,17 @@ callbacksRouter.post("/activity", async (c) => {
   }
 
   // Completion waits for this acknowledgement before delivering the final reply.
-  await setAssistantThreadStatusBestEffort(
-    c.env,
-    valid.context.channel,
-    valid.context.threadTs,
-    ASSISTANT_WORKING_STATUS,
-    { event: "refresh", traceId, sessionId: valid.sessionId }
-  );
-  // The heartbeat also flushes a step line the throttle held back. Best-effort: it never throws.
-  if (valid.context.sessionCard) await noteCardStep(c.env, valid.sessionId, null);
+  // Automation threads carry no status: a write would create a Slack session
+  // that no completion ever moves out of `processing`.
+  if (!valid.context.automationId) {
+    await setAgentSessionStatusBestEffort(
+      c.env,
+      valid.context.channel,
+      valid.context.threadTs,
+      "processing",
+      { event: "refresh", traceId, sessionId: valid.sessionId }
+    );
+  }
 
   log.info("http.request", {
     trace_id: traceId,
@@ -439,56 +428,6 @@ callbacksRouter.post("/activity", async (c) => {
     duration_ms: Date.now() - startTime,
   });
 
-  return c.json({ ok: true });
-});
-
-/**
- * Callback endpoint for pull request state: a pull request the agent opened,
- * or a later lifecycle change (merged, closed, reopened). Updates the session
- * card; a session without a card is left alone.
- */
-callbacksRouter.post("/pr_state", async (c) => {
-  const startTime = Date.now();
-  const traceId = c.req.header("x-trace-id") || crypto.randomUUID();
-  let payload: unknown;
-  try {
-    payload = await c.req.json();
-  } catch {
-    return rejectInvalidPayload(c, "/callbacks/pr_state", traceId, startTime);
-  }
-  const parsed = prStateCallbackSchema.safeParse(payload);
-  if (!parsed.success || !isSignedCallbackPayload(payload)) {
-    return rejectInvalidPayload(c, "/callbacks/pr_state", traceId, startTime);
-  }
-  const valid = parsed.data;
-
-  const rejection = await rejectInvalidCallback(c, payload, {
-    path: "/callbacks/pr_state",
-    traceId,
-    startTime,
-  });
-  if (rejection) return rejection;
-
-  if (Math.abs(startTime - valid.timestamp) > TOKEN_VALIDITY_MS) {
-    return c.json({ error: "unauthorized" }, 401);
-  }
-
-  // A session without a card is left exactly as it was: nothing is looked up or posted.
-  if (!valid.context.sessionCard) return c.json({ ok: true });
-  const { channel, threadTs } = valid.context;
-  if (await isThreadSessionClosed(c.env, channel, threadTs, valid.sessionId)) {
-    return c.json({ ok: true });
-  }
-
-  c.executionCtx.waitUntil(
-    handlePullRequestState(c.env, {
-      sessionId: valid.sessionId,
-      pullRequest: valid.pullRequest,
-      channel,
-      threadTs,
-      traceId,
-    })
-  );
   return c.json({ ok: true });
 });
 
@@ -646,17 +585,16 @@ async function handleToolCallCallback(
     thread_ts: context.threadTs,
   };
 
-  const status = formatToolStatus(payload.tool, payload.args);
-  await Promise.all([
-    setAssistantThreadStatusBestEffort(env, context.channel, context.threadTs, status, {
-      event: "tool_call",
-      traceId,
+  // An automation thread's run may decide to post nothing, so it gets no plan.
+  if (payload.messageId && !context.automationId) {
+    await updateTurnProgress(env, {
       sessionId: payload.sessionId,
-      tool: payload.tool,
-      callId: payload.callId,
-    }),
-    context.sessionCard ? noteCardStep(env, payload.sessionId, status) : undefined,
-  ]);
+      messageId: payload.messageId,
+      channel: context.channel,
+      threadTs: context.threadTs,
+      traceId,
+    });
+  }
 
   log.info("callback.tool_call", {
     ...base,

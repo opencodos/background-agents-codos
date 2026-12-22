@@ -433,6 +433,26 @@ describe("IntegrationSettingsStore", () => {
       ).rejects.toThrow('Model "openai/gpt-5.4" cannot run on the Claude Agent harness.');
     });
 
+    it("reads Slack settings stored with the retired session card options", async () => {
+      (db as unknown as { globalRows: Map<string, GlobalRow> }).globalRows.set("slack", {
+        integration_id: "slack",
+        settings: JSON.stringify({
+          defaults: {
+            sessionInstructions: "Be brief",
+            sessionCard: true,
+            sessionCardEmoji: { prOpen: "opened" },
+          },
+        }),
+        created_at: 1,
+        updated_at: 1,
+      });
+
+      const settings = await store.getGlobal("slack");
+      expect(settings?.defaults).toMatchObject({ sessionInstructions: "Be brief" });
+      expect(settings?.defaults).not.toHaveProperty("sessionCard");
+      expect(settings?.defaults).not.toHaveProperty("sessionCardEmoji");
+    });
+
     it("rejects malformed stored global settings", async () => {
       (db as unknown as { globalRows: Map<string, GlobalRow> }).globalRows.set("github", {
         integration_id: "github",
@@ -1516,34 +1536,6 @@ describe("IntegrationSettingsStore", () => {
       ).rejects.toThrow(IntegrationSettingsValidationError);
     });
 
-    it("round-trips sessionCard at global level", async () => {
-      await store.setGlobal("slack", { defaults: { sessionCard: true } });
-      expect((await store.getGlobal("slack"))?.defaults).toEqual({ sessionCard: true });
-    });
-
-    it("rejects non-boolean sessionCard at global level", async () => {
-      await expect(
-        store.setGlobal("slack", {
-          defaults: { sessionCard: "yes" as unknown as boolean },
-        })
-      ).rejects.toThrow(IntegrationSettingsValidationError);
-    });
-
-    it("round-trips sessionCardEmoji and rejects invalid names", async () => {
-      await store.setGlobal("slack", { defaults: { sessionCardEmoji: { prOpen: "my-pr" } } });
-      expect((await store.getGlobal("slack"))?.defaults).toEqual({
-        sessionCardEmoji: { prOpen: "my-pr" },
-      });
-      await expect(
-        store.setGlobal("slack", { defaults: { sessionCardEmoji: { prOpen: ":Bad:" } } })
-      ).rejects.toThrow(IntegrationSettingsValidationError);
-      await expect(
-        store.setGlobal("slack", {
-          defaults: { sessionCardEmoji: "pr-open" as unknown as Record<string, string> },
-        })
-      ).rejects.toThrow(IntegrationSettingsValidationError);
-    });
-
     it("round-trips requireLinkedGitHub at global level", async () => {
       await store.setGlobal("slack", {
         defaults: { requireLinkedGitHub: true },
@@ -1561,22 +1553,6 @@ describe("IntegrationSettingsStore", () => {
         store.setGlobal("slack", {
           defaults: { requireLinkedGitHub: "yes" as unknown as boolean },
         })
-      ).rejects.toThrow(IntegrationSettingsValidationError);
-    });
-
-    it("rejects sessionCardEmoji at per-repo level (global-only field)", async () => {
-      await expect(
-        store.setRepoSettings("slack", "acme/widgets", {
-          sessionCardEmoji: { prOpen: "pr-open" },
-        } as unknown as { agentNotificationsEnabled?: boolean })
-      ).rejects.toThrow(IntegrationSettingsValidationError);
-    });
-
-    it("rejects sessionCard at per-repo level (global-only field)", async () => {
-      await expect(
-        store.setRepoSettings("slack", "acme/widgets", {
-          sessionCard: true,
-        } as unknown as { agentNotificationsEnabled?: boolean })
       ).rejects.toThrow(IntegrationSettingsValidationError);
     });
 
