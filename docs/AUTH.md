@@ -539,14 +539,15 @@ owner's current permissions, the token's grant, and the workspace policy, so a t
 permission as soon as its owner does, and a suspended owner's tokens are refused.
 
 - Only routes that explicitly accept tokens admit one; other user routes answer
-  `403 personal_access_token_not_accepted`. Today they cover what the MCP server's tools need:
-  listing sessions and reading their state, events, messages, diffs, and child sessions; creating a
-  session and prompting one; stopping, archiving, unarchiving, and renaming one; listing the teams,
-  models, repositories, and environments a new session is started from; reading automations, skills,
-  and the analytics dashboard; creating and triggering automations; and importing skills. A session
-  snapshot read with a token never includes sandbox editor, terminal, or tunnel URLs, and sandbox
-  access, deletion, bulk archiving, child session writes, and pull request creation still refuse
-  tokens. A prompt still has the agent act in the sandbox as the session allows.
+  `403 personal_access_token_not_accepted`. Today they cover downloading a session's screenshots and
+  videos (`GET /sessions/:id/media/:artifactId`), and what the MCP server's tools need: listing
+  sessions and reading their state, events, messages, diffs, and child sessions; creating a session
+  and prompting one; stopping, archiving, unarchiving, and renaming one; listing the teams, models,
+  repositories, and environments a new session is started from; reading automations, skills, and the
+  analytics dashboard; creating and triggering automations; and importing skills. A session snapshot
+  read with a token never includes sandbox editor, terminal, or tunnel URLs, and sandbox access,
+  deletion, bulk archiving, child session writes, and pull request creation still refuse tokens. A
+  prompt still has the agent act in the sandbox as the session allows.
 - `GET /me/teams` and `GET /model-preferences` require no permission of a browser user, since every
   active user needs them. A token reaches them only with `sessions.create`: the route's token opt-in
   carries that requirement (`personalAccessTokens: { accept: true, requires: [...] }`), which

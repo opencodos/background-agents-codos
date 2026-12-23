@@ -147,6 +147,7 @@ sessionMediaStreamRoutes.get(
     authorization: requireSession("read", {
       actorlessGrants: [{ service: "slack-bot" }],
     }),
+    personalAccessTokens: "accept",
   }),
   (c) => dispatchSession(c, handleMediaGet)
 );

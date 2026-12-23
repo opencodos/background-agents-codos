@@ -257,6 +257,41 @@ describe("reading one session with a token", () => {
     // A private session its owner cannot see is not found, as it is for a browser session.
     expect((await withToken(token, `/sessions/${sessionName}`)).status).toBe(404);
   });
+
+  it("downloads a screenshot only with sessions.read, from a session its owner can see", async () => {
+    const { stub, sessionName } = await initSession({ userId: OWNER });
+    const bytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const objectKey = `sessions/${sessionName}/media/shot-1.png`;
+    await env.MEDIA_BUCKET.put(objectKey, bytes, { httpMetadata: { contentType: "image/png" } });
+    await queryDO(
+      stub,
+      "INSERT INTO artifacts (id, type, url, metadata, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+      "shot-1",
+      "screenshot",
+      objectKey,
+      JSON.stringify({ objectKey, mimeType: "image/png" }),
+      1,
+      1
+    );
+    const path = `/sessions/${sessionName}/media/shot-1`;
+
+    const download = await withToken(await issueToken(OWNER, ["sessions.read"]), path);
+    expect(download.status).toBe(200);
+    expect(download.headers.get("Content-Type")).toBe("image/png");
+    expect(new Uint8Array(await download.arrayBuffer())).toEqual(bytes);
+
+    await expectRefusal(
+      await withToken(await issueToken(OWNER, ["automations.read"]), path),
+      403,
+      "permission_required"
+    );
+
+    await env.DB.prepare("UPDATE sessions SET visibility = 'private' WHERE id = ?")
+      .bind(sessionName)
+      .run();
+    const outsider = await withToken(await issueToken(OTHER, ["sessions.read"]), path);
+    expect(outsider.status).toBe(404);
+  });
 });
 
 describe("creating a session with a token", () => {
