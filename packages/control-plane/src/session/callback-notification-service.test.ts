@@ -4,7 +4,6 @@ import type { Logger } from "../logger";
 import {
   CallbackNotificationService,
   SLACK_ACTIVITY_REFRESH_INTERVAL_MS,
-  type CallbackRepository,
   type CallbackServiceEnv,
   type CallbackServiceDeps,
 } from "./callback-notification-service";
@@ -53,7 +52,6 @@ function createMockRepository() {
     getProcessingMessageWithStartedAt: vi.fn<
       MessageRepository["getProcessingMessageWithStartedAt"]
     >(() => null),
-    getSession: vi.fn(() => null),
   };
 }
 
@@ -92,7 +90,6 @@ function createTestHarness(overrides?: {
   };
 
   const deps: CallbackServiceDeps = {
-    repository: repository as CallbackRepository,
     messageRepository: repository as unknown as MessageRepository,
     slackPostScope,
     env,
@@ -148,7 +145,6 @@ describe("CallbackNotificationService", () => {
         } else {
           await harness.service.refreshSlackActivity("msg-1", Date.now());
         }
-        expect(harness.repository.getSession).not.toHaveBeenCalled();
         expect(harness.slackPostScope.getSession).toHaveBeenCalledWith("session-123");
         expect(harness.slackPostScope.getChannelBinding).toHaveBeenCalledWith("C123");
         expect(harness.slackBot.fetch).not.toHaveBeenCalled();
