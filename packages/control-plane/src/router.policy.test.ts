@@ -1019,7 +1019,7 @@ describe("route principal policy", () => {
 });
 
 describe("personal access token reach", () => {
-  it("admits tokens on exactly the routes the MCP server's tools use", () => {
+  it("admits tokens on exactly the routes that opt in", () => {
     // Adding a route here widens what every personal access token can reach. Each one must be
     // gated by permissions a grant can narrow, which admit() enforces when the app is built.
     expect(
@@ -1045,6 +1045,7 @@ describe("personal access token reach", () => {
         "GET /sessions/:id/diff",
         "GET /sessions/:id/diff/:revisionId/files/:fileId",
         "GET /sessions/:id/events",
+        "GET /sessions/:id/media/:artifactId",
         "GET /sessions/:id/messages",
         "GET /skills",
         "GET /skills/:id",
