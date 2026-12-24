@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
-import { TEST_MODELS } from "@open-inspect/shared/models";
+import { isValidModel, TEST_MODELS } from "@open-inspect/shared/models";
 import type { SqlDatabase } from "../db/sql-database";
+import {
+  MODEL_MIN_RUNTIME_GENERATION,
+  SANDBOX_RUNTIME_GENERATION,
+  SANDBOX_RUNTIME_VERSION,
+} from "../sandbox/runtime-manifest";
 import {
   createPromptModelCheck,
   promptModelRefusal,
@@ -16,6 +21,7 @@ function check(overrides: Partial<PromptModelCheckDeps> = {}) {
       { id: "noop" as const, apiKey: true, subscription: false },
     ]),
     providerAuthenticationError: vi.fn(async () => null),
+    getReadyRuntimeVersion: () => null,
     log: { warn: vi.fn() },
     ...overrides,
   };
@@ -63,6 +69,42 @@ describe("createPromptModelCheck", () => {
     await expect(run(TEST_MODELS.default)).resolves.toEqual({
       code: "HARNESS_MODEL_INCOMPATIBLE",
       message: "No noop authentication is configured",
+    });
+  });
+
+  describe("sandbox runtime floor", () => {
+    const readProviderConnections = async () => [
+      { id: "anthropic" as const, apiKey: true, subscription: false },
+    ];
+
+    it.each(["claude", "opencode"] as const)(
+      "refuses a model the ready %s sandbox is too old for",
+      async (harness) => {
+        const { run } = check({
+          readProviderConnections,
+          getHarness: () => harness,
+          getReadyRuntimeVersion: () => "v84-opencode-2-5-1",
+        });
+        for (const model of ["anthropic/claude-sonnet-5-6", "anthropic/claude-opus-5-6"]) {
+          await expect(run(model)).resolves.toEqual({
+            code: "HARNESS_MODEL_INCOMPATIBLE",
+            message: expect.stringContaining("Start a new session"),
+          });
+        }
+        await expect(run("anthropic/claude-sonnet-5-5")).resolves.toBeNull();
+      }
+    );
+
+    it.each([SANDBOX_RUNTIME_VERSION, null])("allows the model on runtime %s", async (version) => {
+      const { run } = check({ readProviderConnections, getReadyRuntimeVersion: () => version });
+      await expect(run("anthropic/claude-sonnet-5-6")).resolves.toBeNull();
+    });
+
+    it("names only catalog models and generations that exist", () => {
+      for (const [model, generation] of Object.entries(MODEL_MIN_RUNTIME_GENERATION)) {
+        expect(isValidModel(model)).toBe(true);
+        expect(generation).toBeLessThanOrEqual(SANDBOX_RUNTIME_GENERATION);
+      }
     });
   });
 

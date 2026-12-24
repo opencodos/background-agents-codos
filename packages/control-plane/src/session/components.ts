@@ -52,6 +52,7 @@ import {
   type SandboxShutdownLifecycle,
   type SandboxLifecycleConfig,
 } from "../sandbox/lifecycle/manager";
+import { evaluateSandboxCommandAvailability } from "../sandbox/lifecycle/decisions";
 import type { ImageBuildLookup } from "../sandbox/lifecycle/image-selection";
 // The composition root supplies launch integration ports, not consumer-facing launch mechanics.
 // oxlint-disable-next-line no-restricted-imports
@@ -565,6 +566,12 @@ export function createSessionRuntime(platform: SessionPlatform, env: Env): Sessi
       getHarness: () => getValidHarnessOrDefault(sessionCoreRepository.getSession()?.harness),
       readProviderConnections,
       providerAuthenticationError: (model) => userEnvResolver.getProviderAuthenticationError(model),
+      getReadyRuntimeVersion: () => {
+        const sandbox = sandboxRepository.getSandbox();
+        return sandbox && evaluateSandboxCommandAvailability(sandbox.status) === "dispatch"
+          ? sandbox.runtime_version
+          : null;
+      },
       log,
     }),
     messageFailures,

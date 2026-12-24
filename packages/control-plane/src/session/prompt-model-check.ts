@@ -2,7 +2,9 @@ import type { HarnessCompatibilityError, HarnessId } from "@open-inspect/shared/
 import type { ModelProviderId, ProviderConnection } from "@open-inspect/shared/model-providers";
 import { HarnessAdmissionError, validateHarnessExecution } from "../harness-admission";
 import type { SqlDatabase } from "../db/sql-database";
+import { parseRuntimeVersionNumber } from "../image-builds/model";
 import type { Logger } from "../logger";
+import { MODEL_MIN_RUNTIME_GENERATION } from "../sandbox/runtime-manifest";
 
 /**
  * Why a prompt's model cannot run. `provider_not_connected` (the code session creation uses) means
@@ -35,7 +37,25 @@ export interface PromptModelCheckDeps {
   /** Usually cached (`createProviderConnectionsCache`): this runs on every enqueue and dispatch. */
   readProviderConnections: () => Promise<ProviderConnection[]>;
   providerAuthenticationError: (model: string) => Promise<string | null>;
+  /**
+   * The runtime version of the sandbox that would take the prompt now, or null when none is ready
+   * or its version is unknown. A sandbox that is still starting is checked at dispatch, once ready.
+   */
+  getReadyRuntimeVersion: () => string | null;
   log: Pick<Logger, "warn">;
+}
+
+/** Why the ready sandbox's runtime is too old for `model`, or null when it is not. */
+function runtimeRefusal(model: string, runtimeVersion: string | null): PromptModelRefusal | null {
+  const minimum = MODEL_MIN_RUNTIME_GENERATION[model];
+  if (minimum === undefined || runtimeVersion === null) return null;
+  const generation = parseRuntimeVersionNumber(runtimeVersion);
+  if (generation === null || generation >= minimum) return null;
+  return {
+    code: "HARNESS_MODEL_INCOMPATIBLE",
+    message:
+      "This session's sandbox is too old for the selected model. Start a new session to use it, or choose another model.",
+  };
 }
 
 /**
@@ -48,6 +68,8 @@ export interface PromptModelCheckDeps {
  * model override) was accepted, and credentials are resolved fresh when the sandbox starts, so a
  * provider that really is gone still fails there. A transient D1 error therefore neither fails
  * the prompt nor throws out of the queue and strands it.
+ *
+ * Last, it refuses a model the ready sandbox's runtime is too old for.
  */
 export function createPromptModelCheck(
   deps: PromptModelCheckDeps
@@ -82,8 +104,10 @@ export function createPromptModelCheck(
     }
     // No client-facing code tells a missing credential apart from an incompatible model.
     const authenticationError = await deps.providerAuthenticationError(model);
-    return authenticationError
-      ? { code: "HARNESS_MODEL_INCOMPATIBLE", message: authenticationError }
-      : null;
+    if (authenticationError) {
+      return { code: "HARNESS_MODEL_INCOMPATIBLE", message: authenticationError };
+    }
+    // Last, after every await, so it reads the sandbox the caller is about to use.
+    return runtimeRefusal(model, deps.getReadyRuntimeVersion());
   };
 }
