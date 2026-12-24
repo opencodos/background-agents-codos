@@ -18,8 +18,9 @@ export const HARNESS_MIN_RUNTIME_GENERATION: Readonly<Partial<Record<string, num
  * First runtime generation that supports each model provider whose credentials the runtime must
  * translate (google-vertex: a credentials file from GOOGLE_VERTEX_CREDENTIALS_JSON; amazon-bedrock:
  * the OpenCode provider settings from AWS_BEARER_TOKEN_BEDROCK and AWS_BEDROCK_REGION). Applies
- * only to sessions whose model provider is listed; the general harness floors stay lower so other
- * sessions keep using older images. Defined once: image selection and builds both read it.
+ * only to sessions whose model provider is listed or whose env holds its credentials, and only where
+ * it is above the harness floor: the highest floor wins. Defined once: image selection and builds
+ * both read it.
  */
 export const PROVIDER_MIN_RUNTIME_GENERATION: Readonly<Partial<Record<string, number>>> = {
   "google-vertex": 82,
@@ -30,3 +31,16 @@ for (const [provider, generation] of Object.entries(PROVIDER_MIN_RUNTIME_GENERAT
     throw new Error(`Runtime floor of ${provider} is above the current sandbox runtime generation`);
   }
 }
+
+/**
+ * First runtime generation that supports each model, for models added after a runtime change. An
+ * older runtime can still accept such a model but misreport its cost, which the session cost limit
+ * relies on. Image selection covers new sandboxes; this covers one that is already running or was
+ * restored from an older snapshot (see session/prompt-model-check.ts).
+ */
+export const MODEL_MIN_RUNTIME_GENERATION: Readonly<Partial<Record<string, number>>> = {
+  "anthropic/claude-sonnet-5-6": 85,
+  "anthropic/claude-opus-5-6": 85,
+  "google-vertex/claude-sonnet-5-6@default": 85,
+  "google-vertex/claude-opus-5-6@default": 85,
+};
