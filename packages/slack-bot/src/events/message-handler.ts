@@ -1,12 +1,12 @@
 import {
+  applyMentionPolicy,
   escapeMrkdwnText,
-  addReaction,
   getChannelInfo,
   getMessageDetails,
-  postEphemeral,
   postMessage,
 } from "@open-inspect/shared/slack";
 import type { CallbackContext } from "@open-inspect/shared/types/session-api";
+import type { ActorEnrollmentOutcome } from "@open-inspect/shared/types/actors";
 import type { SlackMessageAttachment, SlackMessageFile } from "@open-inspect/shared/slack";
 import {
   IMAGE_ONLY_PROMPT_TEXT,
@@ -14,7 +14,6 @@ import {
   toImageAttachments,
   type SlackImageAttachment,
 } from "../attachments";
-import { applyCardEvent } from "../card/update";
 import { createClassifier } from "../classifier";
 import {
   CHANNEL_BINDING_UNAVAILABLE_MESSAGE,
@@ -30,12 +29,12 @@ import {
   type ForwardedMessages,
 } from "../forwarded-messages";
 import { createLogger } from "../logger";
+import { addWorkingReaction, removeWorkingReaction } from "../reactions";
 import { fetchInteractiveThreadContext } from "../interactive-thread-context";
 import {
-  buildWorkingMessage,
+  createStartingStatus,
   formatHarnessModelRefusal,
-  formatStopRequestedNotice,
-  scheduleStartingStatus,
+  type StartingStatus,
 } from "../messages/blocks";
 import {
   formatAttributedRequest,
@@ -46,14 +45,14 @@ import {
 import { maybeAskModeInstruction } from "../messages/ask-mode";
 import { storePendingRequest } from "../pending-requests/pending-request-store";
 import { deliverPrompt } from "../sessions/prompt-delivery";
-import { lookupCompletedOutcome, markTurnRunning } from "../sessions/running-turn-store";
-import { stopRunningTurn } from "../sessions/stop-session";
-import { checkPublicationAccess } from "../sessions/control-plane-client";
-import { resolveEnrolledSlackActor } from "../sessions/enrolled-actor";
 import {
-  announceLaunchedSession,
-  markLaunchedSessionRunning,
+  checkPublicationAccess,
+  enrollActor,
+  readSessionWork,
+} from "../sessions/control-plane-client";
+import {
   loadAuthoritativeSlackLaunchSettings,
+  announceLaunchedSession,
   startSessionAndSendPrompt,
   type SlackLaunchSettings,
 } from "../sessions/session-launcher";
@@ -72,6 +71,7 @@ import {
 } from "../target-clarification";
 import { targetId } from "../targets";
 import type { BackgroundTaskScheduler, Env, ThreadSession } from "../types";
+import { resolveSlackActorIdentity, type SlackActorIdentity } from "../user-identity";
 import {
   EMPTY_INLINE_PROMPT_OPTIONS,
   hasInlinePromptOptions,
@@ -101,14 +101,25 @@ const log = createLogger("handler");
 
 interface IncomingMessageContent {
   text: string;
+  /** The request text with its line breaks kept, for the Slack session title. */
+  title?: string;
   inlinePromptOptions: InlinePromptOptions;
   inlineFlagError?: string;
   /** Images attached to the Slack message, normalized at event ingress. */
   images: SlackImageAttachment[];
-  /** The message as sent, which is what a `stop` reply is matched against. */
-  rawText: string;
   /** Quoted bodies, provenance, and files recovered from explicit Slack shares. */
   forwarded: ForwardedMessages;
+}
+
+/**
+ * The request's text for the session title. `stripMentions` joins lines, and
+ * Slack titles the session with the first one, so this keeps them.
+ */
+function requestTitle(rawText: string): string | undefined {
+  const parsed = parseInlinePromptFlags(applyMentionPolicy(rawText, "strip"), {
+    allowModeFlags: true,
+  });
+  return parsed.ok && parsed.text ? parsed.text : undefined;
 }
 
 function hasRunnableContent(content: IncomingMessageContent): boolean {
@@ -124,7 +135,7 @@ function parseMessageEventContent(
   const forwarded = collectForwardedMessages(event.attachments);
   return {
     text: parsedFlags.ok ? parsedFlags.text : "",
-    rawText: event.text,
+    title: requestTitle(event.text),
     images: toImageAttachments([...(event.files ?? []), ...forwarded.files], traceId),
     forwarded,
     inlinePromptOptions: parsedFlags.ok ? parsedFlags.options : EMPTY_INLINE_PROMPT_OPTIONS,
@@ -132,9 +143,16 @@ function parseMessageEventContent(
   };
 }
 
-/** Inline overrides show the status themselves once they resolve. */
-function showsStartingStatusNow(content: IncomingMessageContent): boolean {
+/**
+ * Whether a follow-up shows its status as soon as it arrives. Inline overrides
+ * show it once they resolve, and a launch shows it once its plan is posted.
+ */
+function showsStartingStatusNow(
+  content: IncomingMessageContent,
+  admission: Exclude<ThreadSessionAdmission, { kind: "stop" }>
+): boolean {
   return (
+    admission.kind === "followUp" &&
     !content.inlineFlagError &&
     !hasInlinePromptOptions(content.inlinePromptOptions) &&
     hasRunnableContent(content)
@@ -168,7 +186,7 @@ interface IncomingMessageParams {
   channelDescription?: string;
   env: Env;
   traceId?: string;
-  scheduleBackground: BackgroundTaskScheduler;
+  startingStatus: StartingStatus;
 }
 
 /** A `stop` carries the notice that tells the thread why; posting it is the caller's choice. */
@@ -214,59 +232,32 @@ async function resolveThreadSessionAdmission(
   return { kind: "followUp", session, threadTs };
 }
 
-const MENTION_PATTERN = /<@[^>]+>/;
+const ENROLLMENT_REFUSAL_MESSAGES: Record<Exclude<ActorEnrollmentOutcome, "enrolled">, string> = {
+  // A hidden profile email (e.g. Slack Connect), a missing scope, or a failed
+  // users.info lookup all look the same here, so the reply names none of them.
+  email_required:
+    "I couldn't read the email on your Slack profile, so I can't link you to an Open-Inspect account. Please try again, or ask an admin to check that the bot can read Slack profile emails.",
+  admission_denied:
+    "Your account is not authorized to join this Open-Inspect workspace. Sign in on the web with the email on your Slack profile, or ask an administrator to check the admission allowlists.",
+  unavailable: "Sorry, I couldn't verify your account right now. Please try again in a moment.",
+};
 
 /**
- * Whether a reply is only the word `stop`, once mentions of this bot are
- * removed. A reply with no mentions needs no bot identity; any other mention,
- * or a bot identity that cannot be resolved while there is one, is not a stop.
+ * Resolve the sender's Slack identity and enroll it with its profile. The
+ * control plane links a new actor to an existing user by email only when it
+ * enrolls the actor, so this must succeed before any request carrying the
+ * actor; otherwise the caller replies with `refusal` and stops.
  */
-async function isStopKeyword(
+async function resolveEnrolledSlackActor(
   env: Env,
-  content: IncomingMessageContent,
+  user: string,
   traceId: string | undefined
-): Promise<boolean> {
-  if (content.inlineFlagError || content.images.length > 0 || content.forwarded.hasBody) {
-    return false;
-  }
-  // Cheap exit before any identity lookup.
-  if (!/stop/i.test(content.rawText)) return false;
-  let text = content.rawText;
-  if (MENTION_PATTERN.test(text)) {
-    const botUserId = (await getBotIdentity(env, traceId))?.userId;
-    if (!botUserId) return false;
-    text = text.replace(new RegExp(`<@${botUserId}(?:\\|[^>]*)?>`, "g"), "");
-  }
-  return text.trim().toLowerCase() === "stop";
-}
-
-/**
- * Ask for the thread's session to be stopped for a `stop` reply. Always handled
- * here: the word is never sent to the agent as a prompt.
- */
-async function stopFromKeyword(
-  params: IncomingMessageParams,
-  threadTs: string,
-  sessionId: string
-): Promise<void> {
-  const { env, channel, user, traceId } = params;
-  const outcome = await stopRunningTurn(env, {
-    channel,
-    threadTs,
-    userId: user,
-    sessionId,
-    traceId,
-  });
-  if (outcome.kind === "refused") {
-    await postEphemeral(env.SLACK_BOT_TOKEN, channel, user, outcome.message, {
-      thread_ts: threadTs,
-    });
-  } else if (outcome.kind === "requested" && !outcome.card) {
-    // With a card, it says who asked; a reply would only repeat it.
-    await postMessage(env.SLACK_BOT_TOKEN, channel, formatStopRequestedNotice(user), {
-      thread_ts: threadTs,
-    });
-  }
+): Promise<{ ok: true; actor: SlackActorIdentity } | { ok: false; refusal: string }> {
+  const actor = await resolveSlackActorIdentity(env.SLACK_BOT_TOKEN, user);
+  const enrollment = await enrollActor(env, actor, traceId);
+  return enrollment === "enrolled"
+    ? { ok: true, actor }
+    : { ok: false, refusal: ENROLLMENT_REFUSAL_MESSAGES[enrollment] };
 }
 
 /**
@@ -287,13 +278,9 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
     channelDescription,
     env,
     traceId,
-    scheduleBackground,
+    startingStatus,
   } = params;
   const { text: messageText, images, forwarded, inlinePromptOptions, inlineFlagError } = content;
-  if (admission.kind === "followUp" && (await isStopKeyword(env, content, traceId))) {
-    await stopFromKeyword(params, admission.threadTs, admission.session.sessionId);
-    return;
-  }
   const hasInlineOverrides = hasInlinePromptOptions(inlinePromptOptions);
   if (inlineFlagError) {
     await postMessage(env.SLACK_BOT_TOKEN, channel, inlineFlagError, {
@@ -323,6 +310,17 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
 
   if (admission.kind === "followUp") {
     const { session: existingSession, threadTs } = admission;
+    // A refused follow-up starts no turn. It takes back the status it showed,
+    // unless the session's own turn is still running or queued.
+    const refused = () =>
+      startingStatus.clear(async () => {
+        // A thread this refusal closed takes only `closed`, which also removes
+        // the stop button its `processing` showed.
+        if ((await lookupThreadSession(env, channel, threadTs))?.closed) return "closed";
+        return (await readSessionWork(env, existingSession.sessionId, channel, traceId)) === "busy"
+          ? "keep"
+          : "active";
+      });
     let turnPlan: ResolvedTurnPlan | undefined;
     if (hasInlineOverrides) {
       const availability = await getAuthoritativeModelAvailability(env, traceId);
@@ -330,7 +328,7 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
         await postMessage(env.SLACK_BOT_TOKEN, channel, MODEL_PREFERENCES_UNAVAILABLE_MESSAGE, {
           thread_ts: threadTs,
         });
-        return;
+        return refused();
       }
       const resolvedTurn = resolveInlinePromptOptions(
         inlinePromptOptions,
@@ -346,12 +344,12 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
         await postMessage(env.SLACK_BOT_TOKEN, channel, resolvedTurn.error, {
           thread_ts: threadTs,
         });
-        return;
+        return refused();
       }
       turnPlan = resolvedTurn.turnPlan;
     }
     if (hasInlineOverrides) {
-      scheduleStartingStatus(scheduleBackground, env, channel, threadTs, traceId);
+      startingStatus.show(threadTs, content.title);
     }
     // `!ask` on the opening request keeps the whole thread in ask mode.
     const askMode = existingSession.askMode === true;
@@ -364,7 +362,6 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       reasoningEffort: turnPlan?.effective.reasoningEffort ?? existingSession.reasoningEffort,
       reactionMessageTs: ts,
       ...(askMode ? { askMode } : {}),
-      ...(existingSession.sessionCard ? { sessionCard: true as const } : {}),
     };
     const channelContext = channelName ? formatChannelContext(channelName, channelDescription) : "";
     // The session already has its own turns, so only forward the human
@@ -387,12 +384,13 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
     ]);
     if (!enrollment.ok) {
       await postMessage(env.SLACK_BOT_TOKEN, channel, enrollment.refusal, { thread_ts: threadTs });
-      return;
+      return refused();
     }
     const { actor } = enrollment;
     const interimContext = interimHistory
       ? formatInterimThreadContext(interimHistory.messages)
       : "";
+    await startingStatus.written();
     const promptResult = await deliverPrompt(env, {
       sessionId: existingSession.sessionId,
       content: maybeAskModeInstruction(
@@ -416,40 +414,6 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       traceId,
     });
     if (promptResult.ok) {
-      // A fast follow-up can finish before it is accepted here; its completion already
-      // left a tombstone, and adding the finished message to the card would strand it.
-      const finished = existingSession.sessionCard
-        ? await lookupCompletedOutcome(
-            env,
-            existingSession.sessionId,
-            promptResult.data.messageId
-          ).catch(() => null)
-        : null;
-      const messageId = promptResult.data.messageId;
-      const card = existingSession.sessionCard
-        ? await applyCardEvent(
-            env,
-            existingSession.sessionId,
-            finished === null
-              ? { type: "turn_accepted", messageId }
-              : finished === "stopped"
-                ? { type: "turn_stopped", messageId }
-                : { type: "turn_completed", messageId, success: finished !== "failed" }
-          )
-        : null;
-      await markTurnRunning(env, channel, threadTs, {
-        sessionId: existingSession.sessionId,
-        messageId: promptResult.data.messageId,
-        card: existingSession.sessionCard === true,
-      }).catch((error: unknown) =>
-        log.warn("running_turn.mark_failed", {
-          trace_id: traceId,
-          channel,
-          thread_ts: threadTs,
-          session_id: existingSession.sessionId,
-          error: error instanceof Error ? error : new Error(String(error)),
-        })
-      );
       // Only advance the checkpoint past messages we know were considered.
       // When the interim fetch failed, keeping the old watermark lets the
       // next follow-up retry the window; at worst it re-includes this
@@ -458,18 +422,7 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       if (!interimFetchFailed) {
         await advanceLastPromptTs(env, channel, threadTs, ts);
       }
-      // With a card, the state reaction on the original message replaces the eyes.
-      if (card) return;
-      const reactionResult = await addReaction(env.SLACK_BOT_TOKEN, channel, ts, "eyes");
-      if (!reactionResult.ok && reactionResult.error !== "already_reacted") {
-        log.warn("slack.reaction.add", {
-          trace_id: traceId,
-          channel,
-          message_ts: ts,
-          reaction: "eyes",
-          slack_error: reactionResult.error,
-        });
-      }
+      await addWorkingReaction(env, channel, ts, traceId);
       return;
     }
     if (promptResult.reason === "channel_scope_denied") {
@@ -477,17 +430,17 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       await postMessage(env.SLACK_BOT_TOKEN, channel, THREAD_CLOSED_MESSAGE, {
         thread_ts: threadTs,
       });
-      return;
+      return refused();
     }
     // An image-only follow-up that lost every image sends no prompt; the
     // user was already told inside deliverPrompt.
-    if (promptResult.reason === "no_images_delivered") return;
+    if (promptResult.reason === "no_images_delivered") return refused();
     if (promptResult.reason === "provider_not_connected") {
       // The control plane names the provider and where to connect it.
       await postMessage(env.SLACK_BOT_TOKEN, channel, escapeMrkdwnText(promptResult.message), {
         thread_ts: threadTs,
       });
-      return;
+      return refused();
     }
     if (promptResult.reason === "harness_model_incompatible") {
       await postMessage(
@@ -496,7 +449,7 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
         formatHarnessModelRefusal(promptResult.message),
         { thread_ts: threadTs }
       );
-      return;
+      return refused();
     }
     if (promptResult.reason === "transient") {
       await postMessage(
@@ -505,13 +458,13 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
         "Sorry, I couldn't send your follow-up. Please try again.",
         { thread_ts: threadTs }
       );
-      return;
+      return refused();
     }
     if (promptResult.reason === "forbidden") {
       await postMessage(env.SLACK_BOT_TOKEN, channel, "you do not have access to this session", {
         thread_ts: threadTs,
       });
-      return;
+      return refused();
     }
     // Actor-concealed 404s must not disable a thread that remains publishable for the channel.
     if (
@@ -526,9 +479,11 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       await closeThreadSession(env, channel, threadTs, existingSession.sessionId);
     }
     await postMessage(env.SLACK_BOT_TOKEN, channel, THREAD_CLOSED_MESSAGE, { thread_ts: threadTs });
-    return;
+    return refused();
   }
 
+  // From here the request launches a new session. The launch shows the status
+  // once its plan is posted, and takes it back if no turn starts.
   const binding = await resolveChannelBinding(env, channel, threadTs || ts, traceId);
   if (!binding) return;
   const { teamId } = binding;
@@ -566,7 +521,6 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
       return;
     }
     launchPlan = launchPlanFromTurn(resolvedTurn.turnPlan);
-    scheduleStartingStatus(scheduleBackground, env, channel, threadTs || ts, traceId);
   }
 
   const [enrollment, threadHistory] = await Promise.all([
@@ -661,13 +615,7 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
     target_kind: result.target.kind,
     target_id: targetId(result.target),
   });
-  const ack = buildWorkingMessage();
-  const ackResult = await postMessage(env.SLACK_BOT_TOKEN, channel, ack.text, {
-    thread_ts: threadKey,
-    blocks: ack.blocks,
-  });
-  const ackTs = ackResult.ok ? ackResult.ts : undefined;
-  scheduleStartingStatus(scheduleBackground, env, channel, threadKey, traceId);
+  const reacted = await addWorkingReaction(env, channel, ts, traceId);
   const sessionResult = await startSessionAndSendPrompt(env, {
     target: result.target,
     teamId,
@@ -676,6 +624,7 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
     messageText: formatAttributedRequest(actor.senderLabel, requestText, forwarded.entries),
     actor,
     messageTs: ts,
+    reactionMessageTs: reacted ? ts : undefined,
     previousMessages,
     channelName,
     channelDescription,
@@ -685,30 +634,20 @@ async function handleIncomingMessage(params: IncomingMessageParams): Promise<voi
     launchPlan,
     askMode: inlinePromptOptions.mode === "ask",
     launchSettings,
+    startingStatus,
+    statusTitle: content.title,
     traceId,
   });
-  if (!sessionResult) return;
-  if (ackTs) {
-    await announceLaunchedSession(
-      env,
-      {
-        channel,
-        threadTs: threadKey,
-        ackTs,
-        ownerUserId: user,
-        originTs: ts,
-        session: sessionResult,
-      },
-      scheduleBackground,
-      traceId
-    );
-  } else {
-    await markLaunchedSessionRunning(
-      env,
-      { channel, threadTs: threadKey, session: sessionResult },
-      traceId
-    );
+  if (!sessionResult) {
+    startingStatus.clear();
+    if (reacted) await removeWorkingReaction(env, channel, ts, traceId);
+    return;
   }
+  await announceLaunchedSession(
+    env,
+    { channel, threadTs: threadKey, ownerUserId: user, session: sessionResult },
+    traceId
+  );
 }
 
 /**
@@ -746,9 +685,16 @@ export async function handleAppMention(
   }
   const parsedFlags = parseInlinePromptFlags(stripMentions(event.text), { allowModeFlags: true });
   const messageText = parsedFlags.ok ? parsedFlags.text : "";
+  const title = requestTitle(event.text);
   const threadKey = event.thread_ts || event.ts;
-  if (messageText && parsedFlags.ok && !hasInlinePromptOptions(parsedFlags.options))
-    scheduleStartingStatus(scheduleBackground, env, event.channel, threadKey, traceId);
+  const startingStatus = createStartingStatus(scheduleBackground, env, event.channel, traceId);
+  if (
+    admission.kind === "followUp" &&
+    messageText &&
+    parsedFlags.ok &&
+    !hasInlinePromptOptions(parsedFlags.options)
+  )
+    startingStatus.show(threadKey, title);
 
   // app_mention events don't carry the message's `files` array and may arrive
   // without its `attachments`, so when either is missing we recover the message
@@ -796,19 +742,20 @@ export async function handleAppMention(
   const images = toImageAttachments([...details.files, ...forwarded.files], traceId);
   const content: IncomingMessageContent = {
     text: messageText,
-    rawText: event.text,
+    title,
     images,
     forwarded,
     inlinePromptOptions: parsedFlags.ok ? parsedFlags.options : EMPTY_INLINE_PROMPT_OPTIONS,
     inlineFlagError: parsedFlags.ok ? undefined : parsedFlags.error,
   };
   if (
+    admission.kind === "followUp" &&
     parsedFlags.ok &&
     !hasInlinePromptOptions(parsedFlags.options) &&
     !messageText &&
     hasRunnableContent(content)
   ) {
-    scheduleStartingStatus(scheduleBackground, env, event.channel, threadKey, traceId);
+    startingStatus.show(threadKey, title);
   }
   await handleIncomingMessage({
     content,
@@ -820,7 +767,7 @@ export async function handleAppMention(
     ...describeChannel(channelInfo),
     env,
     traceId,
-    scheduleBackground,
+    startingStatus,
   });
 }
 
@@ -855,14 +802,9 @@ export async function handleDirectMessage(
     return;
   }
   const content = parseMessageEventContent(event, traceId);
-  if (showsStartingStatusNow(content)) {
-    scheduleStartingStatus(
-      scheduleBackground,
-      env,
-      event.channel,
-      event.thread_ts || event.ts,
-      traceId
-    );
+  const startingStatus = createStartingStatus(scheduleBackground, env, event.channel, traceId);
+  if (showsStartingStatusNow(content, admission)) {
+    startingStatus.show(event.thread_ts || event.ts, content.title);
   }
   await handleIncomingMessage({
     content,
@@ -873,7 +815,7 @@ export async function handleDirectMessage(
     threadTs: event.thread_ts,
     env,
     traceId,
-    scheduleBackground,
+    startingStatus,
   });
 }
 
@@ -959,8 +901,9 @@ export async function handleUntaggedThreadReply(
   if (!admitted) return false;
 
   const { admission, content } = admitted;
-  if (showsStartingStatusNow(content)) {
-    scheduleStartingStatus(scheduleBackground, env, reply.channel, reply.threadTs, traceId);
+  const startingStatus = createStartingStatus(scheduleBackground, env, reply.channel, traceId);
+  if (showsStartingStatusNow(content, admission)) {
+    startingStatus.show(reply.threadTs, content.title);
   }
   const channelInfo = await getChannelInfo(env.SLACK_BOT_TOKEN, reply.channel).catch(
     () => undefined
@@ -975,7 +918,7 @@ export async function handleUntaggedThreadReply(
     ...describeChannel(channelInfo),
     env,
     traceId,
-    scheduleBackground,
+    startingStatus,
   });
   return true;
 }
