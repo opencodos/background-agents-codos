@@ -1051,6 +1051,7 @@ describe("personal access token reach", () => {
         "GET /skills/:id",
         "POST /automations",
         "POST /automations/:id/trigger",
+        "PUT /automations/:id",
         "PATCH /sessions/:id/title",
         "POST /sessions",
         "POST /sessions/:id/archive",
@@ -1092,8 +1093,9 @@ describe("personal access token reach", () => {
 
   it("keeps destructive and administrative neighbours of opted-in routes closed to tokens", () => {
     for (const [method, path] of [
-      ["PUT", "/automations/auto-1"],
+      ["PATCH", "/automations/auto-1"],
       ["DELETE", "/automations/auto-1"],
+      ["POST", "/automations/auto-1/regenerate-key"],
       ["POST", "/automations/auto-1/pause"],
       ["POST", "/automations/auto-1/resume"],
       ["POST", "/skills/import/bulk"],
