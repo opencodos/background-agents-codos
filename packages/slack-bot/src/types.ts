@@ -20,8 +20,6 @@ export interface Env {
   // KV namespace
   SLACK_KV: KVNamespace;
 
-  // One Durable Object per session card (see card/card-do.ts). Without it no card is created.
-  SESSION_CARD?: DurableObjectNamespace;
   // Per-issue lock for escalation decisions (escalations/lock.ts)
   ESCALATION_LOCK?: DurableObjectNamespace;
 
@@ -46,8 +44,8 @@ export interface Env {
   SERVICE_AUTH_SECRET?: string; // Per-service sig1 signing secret; also verifies CP callbacks
   LOG_LEVEL?: string;
   // Fleet escalation buttons (see escalations/). All optional: the buttons are inert unless the
-  // FLEET_LINEAR_* secrets are set. The OPS_* pair is for when the Slack app that posts the escalation
-  // messages is not this bot's own app.
+  // FLEET_LINEAR_CLIENT_* secrets are set. The OPS_* pair is for when the Slack app that posts the
+  // escalation messages is not this bot's own app.
   OPS_SLACK_SIGNING_SECRET?: string;
   OPS_SLACK_BOT_TOKEN?: string;
   FLEET_LINEAR_API_KEY?: string; // optional read-only key; without it reads use the app token
@@ -114,15 +112,6 @@ export interface ThreadSession {
   /** Missing only on mappings persisted before channel bindings. */
   teamId?: string | null;
   closed?: true;
-  /**
-   * Set while a pull request of the session is open, so the mapping outlives
-   * the usual idle window and a reply weeks later still reaches the session.
-   * Every rewrite of the record keeps it, and so keeps the longer lifetime. The value
-   * is when the extension was last renewed.
-   */
-  extendedTtl?: number;
-  /** The session has a status card (set at launch), so its callbacks and turns involve the card. */
-  sessionCard?: true;
   /** Session-target id: a repo id, environment id, or the no-repository sentinel. */
   repoId: string;
   /** Session-target display label, including `No repository` for an empty sandbox. */

@@ -823,7 +823,7 @@ export function planWorkers(s, resources) {
         kv_namespaces: [kvBinding("SLACK_KV", n.kv.slack, kvIds)],
         durable_objects: {
           bindings: [
-            // One object per session card (packages/slack-bot/src/card).
+            // Inert, kept for rollback (packages/slack-bot/src/retired-session-card.ts).
             { name: "SESSION_CARD", class_name: "SessionCardDO" },
             { name: "ESCALATION_LOCK", class_name: "EscalationLockDO" },
           ],
