@@ -48,12 +48,25 @@ export interface SandboxReadiness {
 }
 
 /**
- * Applies sandbox cancellation after session work has been cancelled, and
- * saves the sandbox of a session that is archived.
+ * - `stopped`: the provider confirmed the stop, or no sandbox was ever started.
+ * - `stopping`: a save or stop is still under way and continues by itself.
+ * - `unconfirmed`: the sandbox may still be running; asking again tries again.
  */
-export interface SandboxCancellation {
+export type SandboxRetirementOutcome = "stopped" | "stopping" | "unconfirmed";
+
+/** `unavailable` covers every hold that needs a recovery choice, or whose save has not finished. */
+export type SandboxResumeOutcome = "resumed" | "not_paused" | "unavailable";
+
+/** Session-level commands over the sandbox, applied after the caller was authorized. */
+export interface SandboxSessionCommands {
+  /** Applies sandbox cancellation after session work has been cancelled. */
   cancelSandbox(): Promise<void>;
+  /** Saves the sandbox of a session that is archived. */
   preserveForArchive(): Promise<void>;
+  /** Saves and stops the sandbox, and keeps it stopped until an explicit resume. */
+  retireSandbox(): Promise<SandboxRetirementOutcome>;
+  /** Releases only a saved sandbox's pause; it never chooses between saved and unsaved work. */
+  resumePaused(): SandboxResumeOutcome;
 }
 
 /**
