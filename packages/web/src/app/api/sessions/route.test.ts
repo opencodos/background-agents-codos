@@ -156,12 +156,12 @@ describe("sessions API route (POST)", () => {
     expect(getServerAuthSession).not.toHaveBeenCalled();
   });
 
-  it("gives session creation a longer control-plane timeout than reads", async () => {
+  it("gives session creation a 60-second control-plane timeout", async () => {
     vi.mocked(controlPlaneUserFetch).mockResolvedValue(
       Response.json({ id: "sess1" }, { status: 201 })
     );
 
-    await POST(postRequest({ repoOwner: "o", repoName: "r", model: "m", harness: "claude" }));
+    await POST(postRequest({ repoOwner: "o", repoName: "r" }));
 
     expect(controlPlaneUserFetch).toHaveBeenCalledWith(
       "/sessions",

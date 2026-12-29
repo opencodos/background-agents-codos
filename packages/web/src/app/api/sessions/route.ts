@@ -6,6 +6,9 @@ import { controlPlaneUserFetch } from "@/lib/control-plane";
 import { SESSION_LIST_QUERY_PARAMS } from "@open-inspect/shared/session-list-query";
 import { buildControlPlanePath } from "@/lib/control-plane-query";
 
+/** Covers resolving the target, skills and provider auth, then initializing the session. */
+const SESSION_CREATE_TIMEOUT_MS = 60_000;
+
 export async function GET(request: NextRequest) {
   const routeStart = Date.now();
 
@@ -31,12 +34,6 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({ error: "Failed to fetch sessions" }, { status: 500 });
   }
 }
-
-/**
- * Creating a session resolves its target, skills and provider auth and initializes the session
- * object, which can outlast the default control-plane request timeout; reads stay on the default.
- */
-const SESSION_CREATE_TIMEOUT_MS = 60_000;
 
 export async function POST(request: NextRequest) {
   const rejection = rejectMissingBrowserSessionCookie(request);

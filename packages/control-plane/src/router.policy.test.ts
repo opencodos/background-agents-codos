@@ -1108,6 +1108,7 @@ describe("personal access token reach", () => {
       ["POST", "/integration-settings/github/app-configuration/check"],
       ["POST", "/sessions/session-1/pr"],
       ["POST", "/sessions/session-1/attachments"],
+      ["POST", "/sessions/session-1/media"],
       ["POST", "/sessions/session-1/ws-token"],
       ["POST", "/sessions/session-1/children"],
       ["POST", "/sessions/session-1/children/child-1/prompt"],

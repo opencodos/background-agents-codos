@@ -217,9 +217,10 @@ export async function handleIssueComment(
     return { outcome: "skipped", skip_reason: "no_mention" };
   }
 
-  // The bot's own review command is honoured: after it pushes to a PR, which dismisses the
-  // approval under a stale-review rule, the command is its only way to ask for a fresh review.
-  // A review submits a pull request review, never a comment, so this cannot loop.
+  // Checked before the self-comment guard, so the bot's own command counts: a commit pushed as the
+  // App can dismiss an approval, and this is how the App asks for a fresh review. It cannot loop on
+  // its own output, because a review session is told to submit a PR review and no comments. The
+  // App's login still has to pass the trigger-user gate in `startSession`.
   if (reviewCommand) {
     return handleReviewCommand(env, log, payload, traceId);
   }
