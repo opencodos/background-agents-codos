@@ -3,7 +3,7 @@ import type {
   ReconnectModelProviderAccountRequest,
 } from "@open-inspect/shared/types/provider-accounts";
 import {
-  isOtherProviderAccountPerson,
+  isSameProviderAccountPerson,
   type ModelProviderAccount,
   type ModelProviderAccountStatus,
   type ModelProviderAccountStore,
@@ -317,8 +317,11 @@ export class ModelProviderAccountService {
     const connected = await this.connectParsed(adapter, parsedInput);
     this.validateExternalIdentity(adapter, connected.externalAccountId, account.externalAccountId);
     const snapshot = await this.accounts.getLifecycleSnapshot(account.id);
-    if (snapshot && isOtherProviderAccountPerson(snapshot, connected)) {
-      throw new ProviderAccountServiceError("Provider account belongs to another person", 409);
+    if (snapshot && !isSameProviderAccountPerson(snapshot, connected)) {
+      throw new ProviderAccountServiceError(
+        "Provider account could not be matched to this person",
+        409
+      );
     }
     return this.persistConnectedCredential(
       account,

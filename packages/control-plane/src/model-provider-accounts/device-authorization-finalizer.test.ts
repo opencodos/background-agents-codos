@@ -156,17 +156,50 @@ describe("ProviderDeviceAuthorizationFinalizer", () => {
           new OpenAIModelProviderAccountAdapter(),
           100_000
         )
-      ).rejects.toThrow("Provider account belongs to another person");
+      ).rejects.toThrow("Provider account could not be matched to this person");
       expect(writer.finalizeDeviceAuthorizationReconnect).not.toHaveBeenCalled();
     });
 
-    it("records the person when an account without one is reconnected", async () => {
+    it("refuses to reconnect an account whose holder is unknown", async () => {
       const { finalizer, writer } = subject("created");
 
       await expect(
         finalizer.finalizeTrustedConnection(
           reconnect,
-          { ...connection, externalUserId: "user-a" },
+          { ...connection, externalUserId: "user-a", metadata: { email: "a@x.test" } },
+          new OpenAIModelProviderAccountAdapter(),
+          100_000
+        )
+      ).rejects.toThrow("Provider account could not be matched to this person");
+      expect(writer.finalizeDeviceAuthorizationReconnect).not.toHaveBeenCalled();
+    });
+
+    it("refuses a login that names no person on a known person's account", async () => {
+      const { finalizer, accounts, writer } = subject("created");
+      accounts.getLifecycleSnapshot.mockResolvedValue({ ...winner, externalUserId: "user-a" });
+
+      await expect(
+        finalizer.finalizeTrustedConnection(
+          reconnect,
+          connection,
+          new OpenAIModelProviderAccountAdapter(),
+          100_000
+        )
+      ).rejects.toThrow("Provider account could not be matched to this person");
+      expect(writer.finalizeDeviceAuthorizationReconnect).not.toHaveBeenCalled();
+    });
+
+    it("records the person when an account with the same email is reconnected", async () => {
+      const { finalizer, accounts, writer } = subject("created");
+      accounts.getLifecycleSnapshot.mockResolvedValue({
+        ...winner,
+        account: { ...winner.account, metadata: { email: "A@x.test" } },
+      });
+
+      await expect(
+        finalizer.finalizeTrustedConnection(
+          reconnect,
+          { ...connection, externalUserId: "user-a", metadata: { email: "a@x.test" } },
           new OpenAIModelProviderAccountAdapter(),
           100_000
         )

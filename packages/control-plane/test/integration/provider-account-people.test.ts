@@ -158,11 +158,18 @@ describe("ChatGPT accounts of people in one workspace", () => {
 
   it("refuses a colleague's login on an explicit reconnect", async () => {
     const earlier = await seedUnrecordedAccount("ada@example.com");
-    await expect(connect(grace, "grace-secret", earlier)).rejects.toThrow("another person");
+    await expect(connect(grace, "grace-secret", earlier)).rejects.toThrow("could not be matched");
     await connect(ada, "ada-secret", earlier);
-    await expect(connect(grace, "grace-secret", earlier)).rejects.toThrow("another person");
+    await expect(connect(grace, "grace-secret", earlier)).rejects.toThrow("could not be matched");
 
     expect(await refreshTokenOf(earlier)).toBe("ada-secret");
+  });
+
+  it("refuses to reconnect an earlier account whose holder is unknown", async () => {
+    const earlier = await seedUnrecordedAccount();
+    await expect(connect(grace, "grace-secret", earlier)).rejects.toThrow("could not be matched");
+
+    expect(await refreshTokenOf(earlier)).toBe("earlier-secret");
   });
 
   it("treats the workspace as the identity when no person is named", async () => {

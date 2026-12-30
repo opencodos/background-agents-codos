@@ -594,7 +594,10 @@ describe("ModelProviderAccountService", () => {
         { provider: "openai", refreshToken: "submitted-secret", accountId: "acct-1" },
         "user-1"
       )
-    ).rejects.toMatchObject({ status: 409, message: "Provider account belongs to another person" });
+    ).rejects.toMatchObject({
+      status: 409,
+      message: "Provider account could not be matched to this person",
+    });
     expect(store.atomicWriter.reconnectCredentialAndAccount).not.toHaveBeenCalled();
   });
 

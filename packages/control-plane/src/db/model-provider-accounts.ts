@@ -100,35 +100,34 @@ function sameEmail(left: string | undefined, right: string | undefined): boolean
 }
 
 /**
- * Whether a connection is known to come from someone other than the account's holder. An account
- * without a recorded person is compared by email, and passes when either email is unknown.
+ * Whether a connection comes from the person whose login the account holds. Two user IDs settle it.
+ * When only one side has a user ID, as with accounts connected before it was recorded, it takes the
+ * same email on both. When neither has one, the external account ID already identifies the login.
  */
-export function isOtherProviderAccountPerson(
+export function isSameProviderAccountPerson(
   snapshot: ModelProviderAccountLifecycleSnapshot,
   person: ProviderAccountPerson
 ): boolean {
-  if (!person.externalUserId) return false;
-  if (snapshot.externalUserId) return snapshot.externalUserId !== person.externalUserId;
-  const held = snapshot.account.metadata?.email;
-  const connecting = person.metadata?.email;
-  return held !== undefined && connecting !== undefined && !sameEmail(held, connecting);
+  if (snapshot.externalUserId && person.externalUserId) {
+    return snapshot.externalUserId === person.externalUserId;
+  }
+  if (!snapshot.externalUserId && !person.externalUserId) return true;
+  return sameEmail(snapshot.account.metadata?.email, person.metadata?.email);
 }
 
 /**
- * Pick the account a connection belongs to among those sharing its external account ID. A person
- * matches their own account; an account that predates recording people matches only on the same
- * email, so a workspace member never takes over a colleague's connection. A provider that names no
- * person is identified by the external account ID alone.
+ * Pick the account a connection belongs to among those sharing its external account ID, preferring
+ * the one recorded under the same user ID (or, like the connection, under none).
  */
 function selectByPerson(
   snapshots: ModelProviderAccountLifecycleSnapshot[],
   person: ProviderAccountPerson
 ): ModelProviderAccountLifecycleSnapshot | null {
-  const unrecorded = snapshots.find((snapshot) => snapshot.externalUserId === null) ?? null;
-  if (!person.externalUserId) return unrecorded;
-  const own = snapshots.find((snapshot) => snapshot.externalUserId === person.externalUserId);
-  if (own) return own;
-  return sameEmail(unrecorded?.account.metadata?.email, person.metadata?.email) ? unrecorded : null;
+  return (
+    snapshots.find((snapshot) => snapshot.externalUserId === (person.externalUserId ?? null)) ??
+    snapshots.find((snapshot) => isSameProviderAccountPerson(snapshot, person)) ??
+    null
+  );
 }
 
 function toAccount(row: AccountRow): ModelProviderAccount {

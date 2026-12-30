@@ -4,7 +4,7 @@ import type {
 } from "../auth/model-provider-account-adapters";
 import type { ProcessingProviderAuthorization } from "../db/provider-account-authorizations";
 import {
-  isOtherProviderAccountPerson,
+  isSameProviderAccountPerson,
   type ModelProviderAccountStore,
   type ModelProviderAccountLifecycleSnapshot,
 } from "../db/model-provider-accounts";
@@ -69,8 +69,8 @@ export class ProviderDeviceAuthorizationFinalizer {
         return this.reconnect(transaction, snapshot, connection, adapter, now, identity);
       } else if (account.externalAccountId !== identity) {
         throw new Error("Provider account identity did not match");
-      } else if (isOtherProviderAccountPerson(snapshot, connection)) {
-        throw new Error("Provider account belongs to another person");
+      } else if (!isSameProviderAccountPerson(snapshot, connection)) {
+        throw new Error("Provider account could not be matched to this person");
       }
       return this.reconnect(transaction, snapshot, connection, adapter, now);
     }

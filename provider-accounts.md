@@ -333,8 +333,13 @@ identity on connect, reconnect, and verify; xAI may leave it null.
 
 An OpenAI `external_account_id` names a ChatGPT workspace, which all its members share, so
 `external_user_id` records the person within it and each member keeps their own account. Accounts
-connected before the column existed have no person until they are reconnected; until then a new
-login matches them only on the same email.
+connected before the column existed have no person until they are reconnected. Until then a login is
+matched to them, and may reconnect them, only on the same email; with no email stored, connect the
+login as a new account instead.
+
+A worker from before this column looks accounts up by workspace alone. After rolling back to one,
+don't connect or reconnect ChatGPT accounts until it is rolled forward: with several people
+connected, it could replace a colleague's login.
 
 Provider validity comes from the adapter registry rather than a database `CHECK`, so adding a future
 provider does not require rebuilding this FK parent table. Stores validate provider IDs at every
