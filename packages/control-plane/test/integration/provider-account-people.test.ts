@@ -51,7 +51,8 @@ async function connect(
   await env.DB.prepare(
     `UPDATE model_provider_account_authorizations
      SET state = 'processing', processing_owner = 'owner', processing_started_at = ?,
-         encrypted_provider_data = 'encrypted', provider_state_version = 1
+         encrypted_provider_data = 'encrypted', provider_state_version = 1,
+         interval_ms = 5000
      WHERE id = ?`
   )
     .bind(NOW, id)
