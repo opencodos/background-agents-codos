@@ -63,11 +63,11 @@ describe("route policy table", () => {
   });
 
   it("publishes the complete canonical route catalog", () => {
-    expect(routes).toHaveLength(286);
+    expect(routes).toHaveLength(287);
 
     const paths = routes.map((route) => route.path);
-    expect(new Set(paths).size).toBe(222);
-    expect(new Set(routes.map((route) => `${route.method}:${route.path}`)).size).toBe(286);
+    expect(new Set(paths).size).toBe(223);
+    expect(new Set(routes.map((route) => `${route.method}:${route.path}`)).size).toBe(287);
     expect(routeFor("POST", "/sessions/session-1/sandbox-bootstrap")).toMatchObject({
       authentication: { kind: "handler-authenticated" },
       supportedScmProviders: "all",
