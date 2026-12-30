@@ -40,6 +40,7 @@ const winner: ModelProviderAccountLifecycleSnapshot = {
     archivedAt: null,
   },
   lifecycleVersion: 0,
+  externalUserId: null,
 };
 
 const connection = {
@@ -113,6 +114,69 @@ describe("ProviderDeviceAuthorizationFinalizer", () => {
     expect(writer.finalizeDeviceAuthorizationReconnect).not.toHaveBeenCalled();
   });
 
+  describe("people sharing one workspace", () => {
+    const reconnect: ProcessingProviderAuthorization = {
+      ...authorization,
+      operation: "reconnect",
+      providerAccountId: winner.account.id,
+      targetAccountStatus: "active",
+      targetAccountLifecycleVersion: 0,
+    };
+
+    it("looks up the person and records them on a new account", async () => {
+      const { finalizer, accounts, writer } = subject("created");
+      const person = { ...connection, externalUserId: "user-b", metadata: { email: "b@x.test" } };
+
+      await expect(
+        finalizer.finalizeTrustedConnection(
+          authorization,
+          person,
+          new OpenAIModelProviderAccountAdapter(),
+          100_000
+        )
+      ).resolves.toBe(true);
+      expect(accounts.findLifecycleSnapshotByExternalIdentity).toHaveBeenCalledWith(
+        "openai",
+        "acct-1",
+        person
+      );
+      expect(writer.finalizeDeviceAuthorizationCreate).toHaveBeenCalledWith(
+        expect.objectContaining({ externalAccountId: "acct-1", externalUserId: "user-b" })
+      );
+    });
+
+    it("refuses to reconnect a colleague's account", async () => {
+      const { finalizer, accounts, writer } = subject("created");
+      accounts.getLifecycleSnapshot.mockResolvedValue({ ...winner, externalUserId: "user-a" });
+
+      await expect(
+        finalizer.finalizeTrustedConnection(
+          reconnect,
+          { ...connection, externalUserId: "user-b" },
+          new OpenAIModelProviderAccountAdapter(),
+          100_000
+        )
+      ).rejects.toThrow("Provider account belongs to another person");
+      expect(writer.finalizeDeviceAuthorizationReconnect).not.toHaveBeenCalled();
+    });
+
+    it("records the person when an account without one is reconnected", async () => {
+      const { finalizer, writer } = subject("created");
+
+      await expect(
+        finalizer.finalizeTrustedConnection(
+          reconnect,
+          { ...connection, externalUserId: "user-a" },
+          new OpenAIModelProviderAccountAdapter(),
+          100_000
+        )
+      ).resolves.toBe(true);
+      expect(writer.finalizeDeviceAuthorizationReconnect).toHaveBeenCalledWith(
+        expect.objectContaining({ externalAccountId: "acct-1", externalUserId: "user-a" })
+      );
+    });
+  });
+
   describe("identity-less connections", () => {
     const anthropicCreate: ProcessingProviderAuthorization = {
       ...authorization,
@@ -146,6 +210,7 @@ describe("ProviderDeviceAuthorizationFinalizer", () => {
       accounts.getLifecycleSnapshot.mockResolvedValue({
         account: { ...winner.account, provider: "anthropic", externalAccountId: null },
         lifecycleVersion: 4,
+        externalUserId: null,
       });
 
       await expect(
@@ -172,6 +237,7 @@ describe("ProviderDeviceAuthorizationFinalizer", () => {
       accounts.getLifecycleSnapshot.mockResolvedValue({
         account: { ...winner.account, provider: "anthropic", externalAccountId: null },
         lifecycleVersion: 4,
+        externalUserId: null,
       });
       accounts.findLifecycleSnapshotByExternalIdentity.mockReset().mockResolvedValue(null);
 
@@ -207,10 +273,12 @@ describe("ProviderDeviceAuthorizationFinalizer", () => {
       accounts.getLifecycleSnapshot.mockResolvedValue({
         account: { ...winner.account, provider: "anthropic", externalAccountId: null },
         lifecycleVersion: 4,
+        externalUserId: null,
       });
       accounts.findLifecycleSnapshotByExternalIdentity.mockReset().mockResolvedValue({
         account: { ...winner.account, id: "05".repeat(16), provider: "anthropic" },
         lifecycleVersion: 0,
+        externalUserId: null,
       });
 
       await expect(
@@ -235,6 +303,7 @@ describe("ProviderDeviceAuthorizationFinalizer", () => {
       accounts.getLifecycleSnapshot.mockResolvedValue({
         account: { ...winner.account, provider: "anthropic", externalAccountId: "other-account" },
         lifecycleVersion: 4,
+        externalUserId: null,
       });
 
       await expect(

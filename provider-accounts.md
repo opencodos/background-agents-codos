@@ -298,6 +298,7 @@ CREATE TABLE model_provider_accounts (
   provider TEXT NOT NULL,
   display_name TEXT NOT NULL,
   external_account_id TEXT,
+  external_user_id TEXT,
   status TEXT NOT NULL,
   created_by TEXT,
   updated_by TEXT,
@@ -319,12 +320,21 @@ CREATE INDEX idx_model_provider_accounts_provider_status
 
 CREATE UNIQUE INDEX idx_model_provider_accounts_external_identity
   ON model_provider_accounts(provider, external_account_id)
-  WHERE external_account_id IS NOT NULL AND archived_at IS NULL;
+  WHERE external_account_id IS NOT NULL AND external_user_id IS NULL AND archived_at IS NULL;
+
+CREATE UNIQUE INDEX idx_model_provider_accounts_external_person
+  ON model_provider_accounts(provider, external_account_id, external_user_id)
+  WHERE external_account_id IS NOT NULL AND external_user_id IS NOT NULL AND archived_at IS NULL;
 ```
 
 The uniqueness rule prevents duplicate usable connections to the same provider identity. Providers
 without a stable external ID leave `external_account_id` null. OpenAI requires a trusted external
 identity on connect, reconnect, and verify; xAI may leave it null.
+
+An OpenAI `external_account_id` names a ChatGPT workspace, which all its members share, so
+`external_user_id` records the person within it and each member keeps their own account. Accounts
+connected before the column existed have no person until they are reconnected; until then a new login
+matches them only on the same email.
 
 Provider validity comes from the adapter registry rather than a database `CHECK`, so adding a future
 provider does not require rebuilding this FK parent table. Stores validate provider IDs at every

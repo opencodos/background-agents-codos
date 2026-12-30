@@ -101,6 +101,9 @@ function stores(account: ModelProviderAccount | null = providerAccount()): {
     accounts: {
       list: vi.fn(async () => []),
       getById: vi.fn(async () => account),
+      getLifecycleSnapshot: vi.fn(async () =>
+        account ? { account, lifecycleVersion: 0, externalUserId: null } : null
+      ),
       findByExternalIdentity: vi.fn(async () => null),
       updateDetails: vi.fn(async () => true),
       setStatus: vi.fn(async () => true),
@@ -561,6 +564,38 @@ describe("ModelProviderAccountService", () => {
     });
 
     await expect(service.archive(ACCOUNT_ID, "user-1")).resolves.toBeUndefined();
+  });
+
+  it("refuses to reconnect an account that belongs to another person", async () => {
+    const account = providerAccount();
+    const store = stores(account);
+    vi.mocked(store.accounts.getLifecycleSnapshot).mockResolvedValue({
+      account,
+      lifecycleVersion: 0,
+      externalUserId: "user-a",
+    });
+    const service = createService(
+      store,
+      new ModelProviderAccountAdapterRegistry([
+        adapter({
+          connect: {
+            credential: { refreshToken: "rotated-secret", accessToken: "new-access" },
+            externalAccountId: "acct-1",
+            externalUserId: "user-b",
+          },
+        }),
+      ]),
+      { generateId: () => ACCOUNT_ID, now: () => 1_000 }
+    );
+
+    await expect(
+      service.reconnect(
+        ACCOUNT_ID,
+        { provider: "openai", refreshToken: "submitted-secret", accountId: "acct-1" },
+        "user-1"
+      )
+    ).rejects.toMatchObject({ status: 409, message: "Provider account belongs to another person" });
+    expect(store.atomicWriter.reconnectCredentialAndAccount).not.toHaveBeenCalled();
   });
 
   it("safely reconnects an existing account with the trusted external identity", async () => {

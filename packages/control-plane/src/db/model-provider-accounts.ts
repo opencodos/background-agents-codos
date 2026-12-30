@@ -20,6 +20,7 @@ interface AccountRow {
   provider: string;
   display_name: string;
   external_account_id: string | null;
+  external_user_id: string | null;
   status: string;
   created_by: string | null;
   updated_by: string | null;
@@ -72,6 +73,8 @@ export interface CreateModelProviderAccount {
   provider: ModelProviderId;
   displayName: string;
   externalAccountId?: string | null;
+  /** The person within `externalAccountId`, when the provider names one. */
+  externalUserId?: string | null;
   status?: ModelProviderAccountStatus;
   actorId?: string | null;
   lastVerifiedAt?: number | null;
@@ -82,6 +85,50 @@ export interface CreateModelProviderAccount {
 export interface ModelProviderAccountLifecycleSnapshot {
   account: ModelProviderAccount;
   lifecycleVersion: number;
+  /** Null when the provider names no person, or the account predates recording one. */
+  externalUserId: string | null;
+}
+
+/** What a new connection says about the person behind it. */
+export interface ProviderAccountPerson {
+  externalUserId?: string;
+  metadata?: ProviderAccountMetadata | null;
+}
+
+function sameEmail(left: string | undefined, right: string | undefined): boolean {
+  return left !== undefined && left.toLowerCase() === right?.toLowerCase();
+}
+
+/**
+ * Whether a connection is known to come from someone other than the account's holder. An account
+ * without a recorded person is compared by email, and passes when either email is unknown.
+ */
+export function isOtherProviderAccountPerson(
+  snapshot: ModelProviderAccountLifecycleSnapshot,
+  person: ProviderAccountPerson
+): boolean {
+  if (!person.externalUserId) return false;
+  if (snapshot.externalUserId) return snapshot.externalUserId !== person.externalUserId;
+  const held = snapshot.account.metadata?.email;
+  const connecting = person.metadata?.email;
+  return held !== undefined && connecting !== undefined && !sameEmail(held, connecting);
+}
+
+/**
+ * Pick the account a connection belongs to among those sharing its external account ID. A person
+ * matches their own account; an account that predates recording people matches only on the same
+ * email, so a workspace member never takes over a colleague's connection. A provider that names no
+ * person is identified by the external account ID alone.
+ */
+function selectByPerson(
+  snapshots: ModelProviderAccountLifecycleSnapshot[],
+  person: ProviderAccountPerson
+): ModelProviderAccountLifecycleSnapshot | null {
+  const unrecorded = snapshots.find((snapshot) => snapshot.externalUserId === null) ?? null;
+  if (!person.externalUserId) return unrecorded;
+  const own = snapshots.find((snapshot) => snapshot.externalUserId === person.externalUserId);
+  if (own) return own;
+  return sameEmail(unrecorded?.account.metadata?.email, person.metadata?.email) ? unrecorded : null;
 }
 
 function toAccount(row: AccountRow): ModelProviderAccount {
@@ -106,7 +153,11 @@ function toAccount(row: AccountRow): ModelProviderAccount {
 }
 
 function toLifecycleSnapshot(row: AccountRow): ModelProviderAccountLifecycleSnapshot {
-  return { account: toAccount(row), lifecycleVersion: row.lifecycle_version };
+  return {
+    account: toAccount(row),
+    lifecycleVersion: row.lifecycle_version,
+    externalUserId: row.external_user_id,
+  };
 }
 
 export class ModelProviderAccountStore {
@@ -122,16 +173,17 @@ export class ModelProviderAccountStore {
     return this.db
       .prepare(
         `INSERT INTO model_provider_accounts (
-           id, provider, display_name, external_account_id,
+           id, provider, display_name, external_account_id, external_user_id,
            status, created_by, updated_by, last_verified_at,
            created_at, updated_at, metadata
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         input.id,
         input.provider,
         input.displayName,
         input.externalAccountId ?? null,
+        input.externalUserId ?? null,
         input.status ?? "active",
         input.actorId ?? null,
         input.actorId ?? null,
@@ -179,40 +231,40 @@ export class ModelProviderAccountStore {
 
   async findByExternalIdentity(
     provider: ModelProviderId,
-    externalAccountId: string
+    externalAccountId: string,
+    person: ProviderAccountPerson = {}
   ): Promise<ModelProviderAccount | null> {
-    assertModelProviderId(provider);
-    const row = await this.db
-      .prepare(
-        `SELECT * FROM model_provider_accounts
-         WHERE provider = ? AND external_account_id = ?
-            AND archived_at IS NULL AND auth_kind = 'subscription'`
-      )
-      .bind(provider, externalAccountId)
-      .first<AccountRow>();
-    return row ? toAccount(row) : null;
+    const snapshot = await this.findLifecycleSnapshotByExternalIdentity(
+      provider,
+      externalAccountId,
+      person
+    );
+    return snapshot?.account ?? null;
   }
 
   async findLifecycleSnapshotByExternalIdentity(
     provider: ModelProviderId,
-    externalAccountId: string
+    externalAccountId: string,
+    person: ProviderAccountPerson = {}
   ): Promise<ModelProviderAccountLifecycleSnapshot | null> {
     assertModelProviderId(provider);
-    const row = await this.db
+    const rows = await this.db
       .prepare(
         `SELECT * FROM model_provider_accounts
          WHERE provider = ? AND external_account_id = ?
            AND archived_at IS NULL AND auth_kind = 'subscription'`
       )
       .bind(provider, externalAccountId)
-      .first<AccountRow>();
-    return row ? toLifecycleSnapshot(row) : null;
+      .all<AccountRow>();
+    return selectByPerson(rows.results.map(toLifecycleSnapshot), person);
   }
 
   bindUpdateConnection(
     id: string,
     input: {
       externalAccountId: string | null;
+      /** Absent keeps the stored person. */
+      externalUserId?: string | null;
       status: ModelProviderAccountStatus;
       actorId: string;
       lastVerifiedAt: number;
@@ -227,7 +279,8 @@ export class ModelProviderAccountStore {
     return this.db
       .prepare(
         `UPDATE model_provider_accounts
-         SET external_account_id = ?, status = ?, updated_by = ?, last_verified_at = ?,
+         SET external_account_id = ?, external_user_id = COALESCE(?, external_user_id),
+             status = ?, updated_by = ?, last_verified_at = ?,
              updated_at = ?, lifecycle_version = lifecycle_version + 1,
              metadata = CASE WHEN ? = 1 THEN ? ELSE metadata END
          WHERE id = ? AND archived_at IS NULL AND auth_kind = 'subscription'
@@ -240,6 +293,7 @@ export class ModelProviderAccountStore {
       )
       .bind(
         input.externalAccountId,
+        input.externalUserId ?? null,
         input.status,
         input.actorId,
         input.lastVerifiedAt,

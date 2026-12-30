@@ -36,6 +36,12 @@ Open-Inspect creates the account as **ChatGPT account** by default. Use the penc
 name afterward if you want a different display name. Provider accounts are shared by all admitted
 users in this single-tenant deployment; they are not repository-scoped or private to their creator.
 
+You can connect several ChatGPT accounts, including those of several people in one ChatGPT
+workspace: each person's login is its own account. Connecting again with a login that is already
+connected refreshes that account. The first account becomes the default; pick another per session,
+automation, or integration, or change the default. Open-Inspect does not move work from one account
+to another when a usage limit is reached.
+
 ### Step 2: Configure Defaults
 
 In the OpenAI section of **Settings > Model Providers**:
