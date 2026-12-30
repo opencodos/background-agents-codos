@@ -102,8 +102,8 @@ This is deploy-side work outside Open-Inspect, and an outline rather than a test
 
 1. In IAM, create an OIDC identity provider for Modal's issuer, `https://oidc.modal.com`. Modal's tokens carry the audience `oidc.modal.com`, which is the audience the provider expects.
 2. Create an IAM role whose trust policy allows `sts:AssumeRoleWithWebIdentity` from that provider. Scope it with a condition on the token's `sub` claim, which Modal builds from the workspace and environment (for example, `modal:workspace_id:<id>:environment_name:<name>:...`). Attach the [policy](#create-an-iam-policy) above.
-3. Create sandboxes with `include_oidc_identity_token=True`. Modal Functions receive an identity token by default, but Sandboxes need this opt-in. Modal refreshes the token at the path in `MODAL_IDENTITY_TOKEN_FILE`.
-4. In the sandbox environment, set `AWS_ROLE_ARN` to the role and `AWS_WEB_IDENTITY_TOKEN_FILE` to that token file path, so the AWS default credential chain picks them up.
+3. Session sandboxes get the identity token in `MODAL_IDENTITY_TOKEN`. Modal gives sandboxes no token file, so write it to a file that only the agent's user can read when the sandbox starts. It lasts 48 hours and isn't renewed.
+4. In the sandbox environment, set `AWS_ROLE_ARN` to the role and `AWS_WEB_IDENTITY_TOKEN_FILE` to the path of that file, so the AWS default credential chain picks them up.
 
 See AWS's [web identity federation](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_oidc.html) and Modal's [OIDC integration](https://modal.com/docs/guide/oidc-integration).
 
