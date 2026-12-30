@@ -114,6 +114,28 @@ export default defineConfig({
                 expires_in: 3600,
               });
             }
+            if (url.href === "https://chatgpt.com/backend-api/wham/usage") {
+              if (
+                request.headers.get("Authorization") !== "Bearer integration-openai-access-token" ||
+                request.headers.get("ChatGPT-Account-ID") !== "acct-integration"
+              ) {
+                return new Response("Unauthorized", { status: 401 });
+              }
+              return Response.json({
+                plan_type: "team",
+                rate_limit: {
+                  allowed: true,
+                  limit_reached: false,
+                  primary_window: {
+                    used_percent: 83,
+                    limit_window_seconds: 18000,
+                    reset_after_seconds: 1200,
+                    reset_at: 1798627680,
+                  },
+                  secondary_window: null,
+                },
+              });
+            }
             if (url.href === "https://platform.claude.com/v1/oauth/token") {
               const body = JSON.parse(await request.text()) as {
                 code?: string;

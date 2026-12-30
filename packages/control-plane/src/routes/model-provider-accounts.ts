@@ -28,10 +28,12 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { createLogger } from "../logger";
 import { generateId } from "../auth/crypto";
+import { fetchChatGPTUsage, OpenAIOAuthError } from "../auth/openai";
 import { modelProviderAccountAdapterRegistry } from "../auth/model-provider-account-default-adapters";
 import {
   ModelProviderAccountBroker,
   ModelProviderAccountBrokerError,
+  type ModelProviderAccountBrokerStores,
 } from "../auth/model-provider-account-broker";
 import {
   validateProviderApiKey,
@@ -105,6 +107,25 @@ function service(env: Env, ctx: RequestContext): ModelProviderAccountService {
     new D1ModelProviderAccountAtomicWriter(ctx.db, env.PROVIDER_ACCOUNTS_ENCRYPTION_KEY),
     modelProviderAccountAdapterRegistry,
     { generateId: () => generateId(), now: () => Date.now() }
+  );
+}
+
+function accountBroker(
+  env: Env,
+  ctx: Pick<RequestContext, "db">,
+  accounts: ModelProviderAccountBrokerStores["accounts"]
+): ModelProviderAccountBroker {
+  return new ModelProviderAccountBroker(
+    {
+      accounts,
+      credentials: new ProviderCredentialStore(ctx.db, env.PROVIDER_ACCOUNTS_ENCRYPTION_KEY),
+      atomicWriter: new D1ModelProviderAccountAtomicWriter(
+        ctx.db,
+        env.PROVIDER_ACCOUNTS_ENCRYPTION_KEY
+      ),
+    },
+    modelProviderAccountAdapterRegistry,
+    { now: () => Date.now(), createOwner: () => generateId() }
   );
 }
 
@@ -433,6 +454,34 @@ modelProviderAccountRoutes.get("/model-provider-accounts/:id", ACCOUNTS_READ, (c
     );
   })
 );
+/** How much of each ChatGPT usage window an account has used, as OpenAI reports it now. */
+modelProviderAccountRoutes.get("/model-provider-accounts/:id/usage", ACCOUNTS_READ, (c) =>
+  dispatch(c, async (_request, env, params, ctx) => {
+    const id = accountId(params.id);
+    if (id instanceof Response) return id;
+    return accountOperation(ctx, async () => {
+      const account = await service(env, ctx).get(id);
+      if (account.provider !== "openai" || !account.externalAccountId) {
+        return error("Usage is only available for ChatGPT accounts", 400);
+      }
+      const accounts = new ModelProviderAccountStore(ctx.db);
+      const broker = accountBroker(env, ctx, {
+        getById: (accountId) => accounts.getById(accountId),
+        // Checking usage is not using the account, so its "last used" time stays.
+        touchLastUsed: async () => false,
+      });
+      try {
+        const access = await broker.getAccess(id, "openai");
+        const windows = await fetchChatGPTUsage(access.accessToken, account.externalAccountId);
+        return json({ windows });
+      } catch (cause) {
+        if (cause instanceof ModelProviderAccountBrokerError) return error(cause.message, 409);
+        if (cause instanceof OpenAIOAuthError) return error(cause.message, 502);
+        throw cause;
+      }
+    });
+  })
+);
 modelProviderAccountRoutes.patch("/model-provider-accounts/:id", ACCOUNTS_MANAGE, (c) =>
   dispatch(c, async (request, env, params, ctx) => {
     const id = accountId(params.id);
@@ -733,18 +782,7 @@ async function handleProviderAccessWork(
       409
     );
   }
-  const broker = new ModelProviderAccountBroker(
-    {
-      accounts: new ModelProviderAccountStore(ctx.db),
-      credentials: new ProviderCredentialStore(ctx.db, env.PROVIDER_ACCOUNTS_ENCRYPTION_KEY),
-      atomicWriter: new D1ModelProviderAccountAtomicWriter(
-        ctx.db,
-        env.PROVIDER_ACCOUNTS_ENCRYPTION_KEY
-      ),
-    },
-    modelProviderAccountAdapterRegistry,
-    { now: () => Date.now(), createOwner: () => generateId() }
-  );
+  const broker = accountBroker(env, ctx, new ModelProviderAccountStore(ctx.db));
   try {
     return json(
       await broker.getAccess(binding.providerAccountId, parsedProvider, {

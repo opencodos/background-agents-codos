@@ -5,6 +5,7 @@ import {
   extractOpenAIAccountId,
   extractOpenAIAccountProfile,
   extractOpenAIUserId,
+  fetchChatGPTUsage,
   openAIAccessTokenLifetimeMs,
   OpenAIOAuthError,
   OpenAITokenRefreshError,
@@ -18,6 +19,21 @@ describe("openai", () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+  });
+
+  describe("fetchChatGPTUsage", () => {
+    it.each([
+      ["a refusal", new Response("no", { status: 401 }), "OpenAI usage check failed"],
+      [
+        "a reply without limits",
+        Response.json({ plan_type: "team" }),
+        "OpenAI usage check returned invalid data (rate_limit)",
+      ],
+    ])("fails on %s instead of reporting no usage", async (_name, response, message) => {
+      globalThis.fetch = vi.fn().mockResolvedValue(response);
+
+      await expect(fetchChatGPTUsage("access", "account")).rejects.toThrow(message);
+    });
   });
 
   describe("refreshOpenAIToken", () => {

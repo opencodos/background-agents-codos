@@ -43,6 +43,10 @@ belongs to; if that can't be confirmed, connect the login as a new account. The 
 becomes the default; pick another per session, automation, or integration, or change the default.
 Open-Inspect does not move work from one account to another when a usage limit is reached.
 
+To see how close an account is to its limit, call `GET /model-provider-accounts/:id/usage` on the
+control plane with a personal access token that has `provider_accounts.read`. It returns the
+percentage used and the reset time of each usage window, as OpenAI reports them.
+
 ### Step 2: Configure Defaults
 
 In the OpenAI section of **Settings > Model Providers**:

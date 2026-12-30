@@ -19,6 +19,8 @@ const OPENAI_DEVICE_CODE_URL = "https://auth.openai.com/api/accounts/deviceauth/
 const OPENAI_DEVICE_TOKEN_URL = "https://auth.openai.com/api/accounts/deviceauth/token";
 export const OPENAI_DEVICE_VERIFICATION_URL = "https://auth.openai.com/codex/device";
 const OPENAI_DEVICE_REDIRECT_URL = "https://auth.openai.com/deviceauth/callback";
+// The endpoint Codex itself reads for its usage display; OpenAI does not document it.
+const CHATGPT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 const OPENAI_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 const DEFAULT_OPENAI_TOKEN_LIFETIME_SECONDS = 60 * 60;
 const MAX_OPENAI_TOKEN_LIFETIME_SECONDS = 7 * 24 * 60 * 60;
@@ -47,6 +49,18 @@ const deviceAuthorizationSchema = z.object({
 const deviceStatusSchema = z.object({
   authorization_code: z.string().min(1).max(4096),
   code_verifier: z.string().min(1).max(4096),
+});
+
+const chatGPTUsageWindowSchema = z.object({
+  used_percent: z.number(),
+  limit_window_seconds: z.number().int().positive(),
+  reset_at: z.number().int().positive(),
+});
+const chatGPTUsageSchema = z.object({
+  rate_limit: z.object({
+    primary_window: chatGPTUsageWindowSchema.nullish(),
+    secondary_window: chatGPTUsageWindowSchema.nullish(),
+  }),
 });
 
 const openAIAccountIdSchema = z.string().trim().min(1);
@@ -98,6 +112,12 @@ export type OpenAIDeviceAuthorization = {
   userCode: string;
   intervalMs: number;
 };
+export interface ChatGPTUsageWindow {
+  usedPercent: number;
+  windowMs: number;
+  /** Epoch milliseconds. */
+  resetsAt: number;
+}
 export type OpenAIDeviceStatus =
   { status: "pending" } | { status: "authorized"; authorizationCode: string; codeVerifier: string };
 
@@ -257,6 +277,35 @@ export async function refreshOpenAIToken(refreshToken: string): Promise<OpenAITo
         `OpenAI token refresh returned invalid response: ${status}`,
         status
       )
+  );
+}
+
+export async function fetchChatGPTUsage(
+  accessToken: string,
+  accountId: string
+): Promise<ChatGPTUsageWindow[]> {
+  const response = await fetchProvider(CHATGPT_USAGE_URL, {
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "ChatGPT-Account-ID": accountId,
+      "User-Agent": "Open-Inspect",
+    },
+  });
+  const { rate_limit: limits } = await parseProviderResponse(
+    response,
+    chatGPTUsageSchema,
+    openAIResponseError("usage check")
+  );
+  return [limits.primary_window, limits.secondary_window].flatMap((window) =>
+    window
+      ? [
+          {
+            usedPercent: window.used_percent,
+            windowMs: window.limit_window_seconds * 1000,
+            resetsAt: window.reset_at * 1000,
+          },
+        ]
+      : []
   );
 }
 

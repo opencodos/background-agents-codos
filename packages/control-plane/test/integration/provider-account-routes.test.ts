@@ -120,6 +120,34 @@ describe("provider account management routes", () => {
     expectPrivateNoStore(archived);
   });
 
+  it("reports a ChatGPT account's usage without exposing or marking the account used", async () => {
+    const created = await managementFetch("/model-provider-accounts", {
+      method: "POST",
+      body: {
+        provider: "openai",
+        displayName: "Team ChatGPT",
+        refreshToken: "integration-openai-refresh",
+        accountId: "acct-integration",
+      },
+    });
+    const { account } = await created.json<{ account: { id: string } }>();
+
+    const usage = await managementFetch(`/model-provider-accounts/${account.id}/usage`);
+
+    expect(usage.status).toBe(200);
+    expectPrivateNoStore(usage);
+    await expect(usage.json()).resolves.toEqual({
+      windows: [{ usedPercent: 83, windowMs: 18_000_000, resetsAt: 1_798_627_680_000 }],
+    });
+    const after = await managementFetch(`/model-provider-accounts/${account.id}`);
+    await expect(after.json()).resolves.toMatchObject({ account: { lastUsedAt: null } });
+
+    await managementFetch("/model-provider-account-defaults/openai", { method: "DELETE" });
+    await managementFetch(`/model-provider-accounts/${account.id}/disable`, { method: "POST" });
+    const disabled = await managementFetch(`/model-provider-accounts/${account.id}/usage`);
+    expect(disabled.status).toBe(409);
+  });
+
   it("does not replace the default when an existing account reconnects", async () => {
     const first = await managementFetch("/model-provider-accounts", {
       method: "POST",
