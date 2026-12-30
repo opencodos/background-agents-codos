@@ -8,8 +8,20 @@ CREATE TABLE model_provider_api_key_fallbacks (
   updated_at      INTEGER NOT NULL
 );
 
--- The part of a session's daily cost that ran on the API key as a fallback. The
--- daily amount is checked against its sum. Restated with the session's other
--- daily figures, so earlier days need no backfill.
-ALTER TABLE session_usage_daily ADD COLUMN api_key_fallback_cost_usd REAL NOT NULL DEFAULT 0
-  CHECK (api_key_fallback_cost_usd >= 0);
+-- One row per model request allowed on the key. It counts at reserved_usd until
+-- the sandbox reports what the request cost, so a report that never arrives
+-- still uses up the daily amount. session_id has no foreign key on purpose:
+-- deleting a session doesn't undo what the provider billed.
+-- day_index is epoch milliseconds / 86400000.
+CREATE TABLE model_provider_api_key_fallback_requests (
+  id           TEXT PRIMARY KEY,
+  provider     TEXT NOT NULL,
+  session_id   TEXT NOT NULL,
+  day_index    INTEGER NOT NULL,
+  reserved_usd REAL NOT NULL CHECK (reserved_usd >= 0),
+  cost_usd     REAL CHECK (cost_usd >= 0),
+  created_at   INTEGER NOT NULL
+);
+
+CREATE INDEX idx_api_key_fallback_requests_day
+  ON model_provider_api_key_fallback_requests(provider, day_index);

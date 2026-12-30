@@ -7,6 +7,8 @@ import plugin, {
   fetchAccessToken,
   limitedUntil,
   openAIFallback,
+  priceKey,
+  usageCost,
   usageLimit,
 } from "../src/sandbox_runtime/plugins/provider-auth.js";
 
@@ -139,6 +141,7 @@ test("restores ChatGPT catalog prices and sends the brokered account", async () 
       update: (_provider, id, update) => update(models.find((model) => model.id === id)),
     });
     assert.deepEqual(models[0].cost, price);
+    assert.notEqual(priceKey("gpt-6.1-sol", "priority"), priceKey("gpt-6.1-sol"));
 
     const request = { headers: {} };
     hooks[0].callback(request);
@@ -168,13 +171,20 @@ const foreignReasoning = () =>
   Response.json({ error: { code: "invalid_encrypted_content" } }, { status: 400 });
 
 /** One OpenCode model request: the hooks around what the ChatGPT backend answers. */
-function lab({ grant = { granted: true, apiKey: "sk-key" }, chatgpt, openai } = {}) {
+const PRICES = [
+  { input: 2, output: 10, cache: { read: 0.1, write: 2.5 } },
+  { tier: { type: "context", size: 1000 }, input: 4, output: 15, cache: { read: 0.2, write: 5 } },
+];
+
+function lab({ grant = { granted: true, apiKey: "sk-key" }, chatgpt, openai, prices } = {}) {
+  let requests = 0;
   let now = NOW;
   const control = [];
   const sent = [];
   const hooks = openAIFallback({
     env: ENV,
     now: () => now,
+    prices: new Map(prices ? [[priceKey("gpt"), prices]] : []),
     fetchImpl: async (input, init) => {
       if (typeof input === "string") {
         assert.equal(
@@ -182,8 +192,11 @@ function lab({ grant = { granted: true, apiKey: "sk-key" }, chatgpt, openai } = 
           "https://cp.example/sessions/session-1/provider-auth/openai/api-key-fallback"
         );
         assert.equal(init.headers.Authorization, "Bearer sandbox-token");
-        control.push(JSON.parse(init.body));
-        return grant ? Response.json(grant) : new Response("down", { status: 503 });
+        const body = JSON.parse(init.body);
+        control.push(body);
+        if (!grant) return new Response("down", { status: 503 });
+        if (body.type !== "request_key") return Response.json({ ok: true });
+        return Response.json(grant.granted ? { ...grant, requestId: `r${++requests}` } : grant);
       }
       const body = await input.json();
       sent.push({ url: input.url, auth: input.headers.get("authorization"), input: body.input });
@@ -225,7 +238,7 @@ test("reads a usage limit and its reset, and nothing else, from a refusal", asyn
 
 test("tries the login again at its reset, within an hour", () => {
   assert.equal(limitedUntil(NOW + 30 * MINUTE, NOW), NOW + 30 * MINUTE);
-  assert.equal(limitedUntil(NOW + 1000, NOW), NOW + MINUTE);
+  assert.equal(limitedUntil(NOW + 1000, NOW), NOW + 1000);
   assert.equal(limitedUntil(NOW + 5 * 24 * 60 * MINUTE, NOW), NOW + 60 * MINUTE);
   assert.equal(limitedUntil(null, NOW), NOW + 15 * MINUTE);
 });
@@ -246,16 +259,14 @@ test("carries a refused request on with the key, and goes back after the reset",
   assert.equal(await (await run.ask()).text(), "key");
   assert.equal(run.sent.at(-1).url, OPENAI);
   assert.equal(run.sent.length, 3);
-  assert.deepEqual(run.control, [
-    { use: "api_key", resetsAt: NOW + 30 * MINUTE },
-    { use: "api_key", resetsAt: NOW + 30 * MINUTE },
-  ]);
+  const asked = { type: "request_key", resetsAt: NOW + 30 * MINUTE, estimateUsd: null };
+  assert.deepEqual(run.control, [asked, asked]);
 
   limited = false;
   run.advance(31 * MINUTE);
   assert.equal(await (await run.ask()).text(), "login");
   await run.ask();
-  assert.deepEqual(run.control.slice(2), [{ use: "subscription" }]);
+  assert.deepEqual(run.control.slice(2), [{ type: "account_restored" }]);
 });
 
 test("moves requests that were already on their way when another one hit the limit", async () => {
@@ -292,6 +303,56 @@ test("does not treat the key's own rate limit as the login's", async () => {
   assert.deepEqual(
     run.sent.map(({ url }) => url),
     [CHATGPT, OPENAI, OPENAI]
+  );
+});
+
+test("prices usage as OpenCode does", () => {
+  const usage = {
+    input_tokens: 1000,
+    input_tokens_details: { cached_tokens: 600, cache_write_tokens: 100 },
+    output_tokens: 50,
+  };
+  assert.equal(usageCost(usage, PRICES), (300 * 2 + 600 * 0.1 + 100 * 2.5 + 50 * 10) / 1e6);
+  assert.equal(usageCost({ input_tokens: 2000, output_tokens: 1 }, PRICES), (2000 * 4 + 15) / 1e6);
+  assert.equal(usageCost(usage, undefined), null);
+});
+
+test("tells what each request cost before asking for the next", async () => {
+  const usage = { input_tokens: 500, output_tokens: 100 };
+  const events = [
+    { type: "response.created", response: { usage: null } },
+    { type: "response.completed", response: { usage } },
+  ];
+  const stream = events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("");
+  const run = lab({
+    prices: PRICES,
+    chatgpt: () => limitReached(),
+    openai: () => new Response(stream),
+  });
+  // Read as OpenCode does: up to the last event, not to the end of the stream.
+  const reader = (await run.ask()).body.getReader();
+  assert.equal(new TextDecoder().decode((await reader.read()).value), stream);
+  await reader.cancel();
+  await run.ask();
+  const cost = (500 * 2 + 100 * 10) / 1e6;
+  assert.equal(run.control[0].type, "request_key");
+  assert.ok(run.control[0].estimateUsd > 0.02);
+  assert.deepEqual(run.control.slice(1), [
+    { type: "settle", requestId: "r1", costUsd: cost },
+    { type: "request_key", resetsAt: NOW + 30 * MINUTE, estimateUsd: cost },
+  ]);
+});
+
+test("a request OpenAI refuses costs nothing, and an unfinished one keeps its estimate", async () => {
+  let answer = () => new Response("bad", { status: 500 });
+  const run = lab({ prices: PRICES, chatgpt: () => limitReached(), openai: () => answer() });
+  await run.ask();
+  answer = () => new Response("data: {}\n\n");
+  await (await run.ask()).body.cancel();
+  await run.ask();
+  assert.deepEqual(
+    run.control.filter(({ type }) => type === "settle"),
+    [{ type: "settle", requestId: "r1", costUsd: 0 }]
   );
 });
 

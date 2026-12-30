@@ -1,35 +1,37 @@
-import type { SessionCoreRepository } from "./session-core-repository";
+import type { ApiKeyFallbackRepository } from "./api-key-fallback-repository";
 
-export type ApiKeyFallbackUse =
-  { use: "api_key"; resetsAt: number | null } | { use: "subscription" };
+export type ApiKeyFallbackSwitch =
+  { to: "api_key"; sandboxId: string; resetsAt: number | null } | { to: "account" };
 
 /**
- * Which login this session's model requests run on while its connected account is at the usage
- * limit. The sandbox reports each switch; cost that arrives while the API key serves is booked as
- * fallback cost, and the timeline says which login took over.
+ * Says in the session's timeline which login its model requests run on while the connected account
+ * is at its usage limit. Only the display depends on this: what the key costs is booked per
+ * request, in `ApiKeyFallbackStore`.
  */
 export class ApiKeyFallbackService {
   constructor(
-    private readonly repository: Pick<
-      SessionCoreRepository,
-      "isApiKeyFallbackActive" | "setApiKeyFallbackActive"
-    >,
+    private readonly repository: Pick<ApiKeyFallbackRepository, "getSandboxId" | "setSandboxId">,
     private readonly note: (message: string) => void
   ) {}
 
-  /** Reports repeat (one per request on the key), so only a change is recorded. */
-  record(report: ApiKeyFallbackUse): void {
-    const active = report.use === "api_key";
-    if (this.repository.isApiKeyFallbackActive() === active) return;
-    this.repository.setApiKeyFallbackActive(active);
+  /** Reports repeat (one per request on the key), so only a switch is noted. */
+  record(report: ApiKeyFallbackSwitch): void {
+    const previous = this.repository.getSandboxId();
+    if (report.to === "account") {
+      if (previous === null) return;
+      this.repository.setSandboxId(null);
+      this.note("This run is back on the ChatGPT account.");
+      return;
+    }
+    // A replaced sandbox can't report that it went back to the account, so its switch is over.
+    if (previous === report.sandboxId) return;
+    this.repository.setSandboxId(report.sandboxId);
     this.note(
-      report.use === "api_key"
-        ? `ChatGPT usage limit reached. This run continues on the OpenAI API key, billed at API prices, ${
-            report.resetsAt === null
-              ? "until the ChatGPT account is available again."
-              : `until the limit resets (${formatReset(report.resetsAt)}).`
-          }`
-        : "This run is back on the ChatGPT account."
+      `ChatGPT usage limit reached. This run continues on the OpenAI API key, billed at API prices, ${
+        report.resetsAt === null
+          ? "until the ChatGPT account is available again."
+          : `until the limit resets (${formatReset(report.resetsAt)}).`
+      }`
     );
   }
 }

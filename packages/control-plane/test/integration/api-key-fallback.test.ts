@@ -1,14 +1,12 @@
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it } from "vitest";
 import { createExecutionContext, env } from "cloudflare:test";
 import { createProviderApiKey } from "../../src/db/provider-api-keys";
 import { ProviderDefaultStore } from "../../src/db/provider-account-defaults";
-import { MS_PER_DAY } from "../../src/db/utc-day";
 import { cleanD1Tables } from "./cleanup";
 import {
   initNamedSession,
   queryDO,
   routeRequest,
-  seedMessage,
   seedSandboxAuth,
   serviceFetch,
   sqlDatabase,
@@ -67,19 +65,15 @@ async function openAISession(authMode: "provider_account" | "api_key" = "provide
       env,
       createExecutionContext()
     );
-  const step = (messageCostUsd: number, stepId: string) =>
-    stub.fetch("http://internal/internal/sandbox-event", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        type: "step_finish",
-        messageId: "turn-1",
-        stepId,
-        messageCostUsd,
-        sandboxId: "sandbox-1",
-        timestamp: Date.now() / 1000,
-      }),
-    });
+  const request = async (estimateUsd: number | null = 1) =>
+    (await ask({ type: "request_key", resetsAt: RESETS_AT, estimateUsd })).json<{
+      granted: boolean;
+      apiKey?: string;
+      requestId: string;
+      message?: string | null;
+    }>();
+  const settle = (requestId: string, costUsd: number) =>
+    ask({ type: "settle", requestId, costUsd });
   const notes = async () =>
     (
       await queryDO<{ data: string }>(
@@ -87,8 +81,11 @@ async function openAISession(authMode: "provider_account" | "api_key" = "provide
         "SELECT data FROM events WHERE type = 'warning' ORDER BY created_at, rowid"
       )
     ).map((row) => (JSON.parse(row.data) as { message: string }).message);
-  return { name, stub, ask, step, notes };
+  return { name, stub, ask, request, settle, notes };
 }
+
+const readSettings = async () =>
+  (await serviceFetch(SETTINGS)).json<{ dailyLimitUsd: number | null; spentTodayUsd: number }>();
 
 const setLimit = (dailyLimitUsd: number | null) =>
   serviceFetch(SETTINGS, {
@@ -101,7 +98,7 @@ describe("API key fallback", () => {
   beforeEach(async () => {
     await cleanD1Tables();
     await env.DB.exec(
-      "DELETE FROM model_provider_api_key_fallbacks; DELETE FROM session_usage_daily; DELETE FROM model_provider_account_defaults WHERE provider = 'openai'; DELETE FROM model_provider_account_credentials WHERE provider_account_id IN (SELECT id FROM model_provider_accounts WHERE provider = 'openai'); DELETE FROM model_provider_accounts WHERE provider = 'openai';"
+      "DELETE FROM model_provider_api_key_fallbacks; DELETE FROM model_provider_api_key_fallback_requests; DELETE FROM model_provider_account_defaults WHERE provider = 'openai'; DELETE FROM model_provider_account_credentials WHERE provider_account_id IN (SELECT id FROM model_provider_accounts WHERE provider = 'openai'); DELETE FROM model_provider_accounts WHERE provider = 'openai';"
     );
   });
 
@@ -109,13 +106,10 @@ describe("API key fallback", () => {
     await seedOpenAI();
     const session = await openAISession();
 
-    expect(await (await serviceFetch(SETTINGS)).json()).toEqual({
-      dailyLimitUsd: null,
-      spentTodayUsd: 0,
-    });
-    const response = await session.ask({ use: "api_key", resetsAt: RESETS_AT });
-    expect(await response.json()).toEqual({ granted: false, message: null });
+    expect(await readSettings()).toEqual({ dailyLimitUsd: null, spentTodayUsd: 0 });
+    expect(await session.request()).toEqual({ granted: false, message: null });
     expect(await session.notes()).toEqual([]);
+    expect((await readSettings()).spentTodayUsd).toBe(0);
   });
 
   it("needs a stored API key and a positive limit to be turned on", async () => {
@@ -125,79 +119,91 @@ describe("API key fallback", () => {
     expect((await setLimit(null)).status).toBe(200);
   });
 
-  it("grants the key, says so once, books its cost, and returns to the account", async () => {
+  it("grants the key, says so once, and returns to the account", async () => {
     await seedOpenAI();
     expect((await setLimit(5)).status).toBe(200);
     const session = await openAISession();
-    const [{ id: authorId }] = await queryDO<{ id: string }>(
-      session.stub,
-      "SELECT id FROM participants LIMIT 1"
-    );
-    await seedMessage(session.stub, {
-      id: "turn-1",
-      authorId,
-      content: "Build it",
-      source: "web",
-      status: "processing",
-      createdAt: Date.now(),
-      startedAt: Date.now(),
-    });
-    await session.step(1, "on-account");
 
-    const granted = await session.ask({ use: "api_key", resetsAt: RESETS_AT });
+    const granted = await session.ask({ type: "request_key", resetsAt: RESETS_AT });
     expect(granted.headers.get("Cache-Control")).toContain("no-store");
-    expect(await granted.json()).toEqual({ granted: true, apiKey: "sk-fallback-secret" });
-    expect((await session.ask({ use: "api_key", resetsAt: RESETS_AT })).status).toBe(200);
-    expect(await session.notes()).toEqual([
-      "ChatGPT usage limit reached. This run continues on the OpenAI API key, billed at API prices, until the limit resets (2030-01-02 10:48 UTC).",
-    ]);
-
-    await session.step(3.5, "on-key");
-    // The daily limit is checked while the turn runs, so its cost cannot wait for the turn to end.
-    await vi.waitFor(async () => {
-      expect(await (await serviceFetch(SETTINGS)).json()).toEqual({
-        dailyLimitUsd: 5,
-        spentTodayUsd: 2.5,
-      });
+    expect(await granted.json()).toEqual({
+      granted: true,
+      apiKey: "sk-fallback-secret",
+      requestId: expect.any(String),
     });
+    await session.request();
+    const switched =
+      "ChatGPT usage limit reached. This run continues on the OpenAI API key, billed at API prices, until the limit resets (2030-01-02 10:48 UTC).";
+    expect(await session.notes()).toEqual([switched]);
 
-    expect((await session.ask({ use: "subscription" })).status).toBe(200);
-    await session.step(4, "back-on-account");
-    expect((await session.notes()).at(-1)).toBe("This run is back on the ChatGPT account.");
-    expect(
-      await queryDO(
-        session.stub,
-        "SELECT cost_usd, api_key_fallback_cost_usd FROM session_cost_daily"
-      )
-    ).toEqual([{ cost_usd: 4, api_key_fallback_cost_usd: 2.5 }]);
+    // A replaced sandbox starts over: its own switch is news again.
+    await queryDO(session.stub, "UPDATE sandbox SET modal_sandbox_id = 'sandbox-2'");
+    await session.request();
+    expect(await session.notes()).toEqual([switched, switched]);
+
+    for (let i = 0; i < 2; i++) await session.ask({ type: "account_restored" });
+    expect(await session.notes()).toEqual([
+      switched,
+      switched,
+      "This run is back on the ChatGPT account.",
+    ]);
   });
 
-  it("refuses once today's limit is used up, whichever session used it", async () => {
+  it("counts a request at its estimate until its cost is reported, once", async () => {
     await seedOpenAI();
     await setLimit(5);
-    const other = await openAISession();
-    const today = Math.floor(Date.now() / MS_PER_DAY);
-    const insert = env.DB.prepare(
-      `INSERT INTO session_usage_daily (session_id, day_index, cost_usd, api_key_fallback_cost_usd)
-       VALUES (?, ?, 9, ?)`
-    );
-    await env.DB.batch([insert.bind(other.name, today, 5), insert.bind(other.name, today - 1, 9)]);
     const session = await openAISession();
+    const { requestId } = await session.request(2);
+    expect((await readSettings()).spentTodayUsd).toBe(2);
 
-    const refused = await (await session.ask({ use: "api_key" })).json<{ message: string }>();
-    expect(refused).toMatchObject({ granted: false });
+    await session.settle(requestId, 0.5);
+    await session.settle(requestId, 0);
+    expect((await readSettings()).spentTodayUsd).toBe(0.5);
+
+    // Another session's report can't touch it, and an unpriced request isn't free.
+    const other = await openAISession();
+    const second = await session.request(null);
+    await other.settle(second.requestId, 0);
+    expect((await readSettings()).spentTodayUsd).toBe(1.5);
+  });
+
+  it("refuses once today's limit is used up, also after the session is deleted", async () => {
+    await seedOpenAI();
+    await setLimit(5);
+    const first = await openAISession();
+    const { requestId } = await first.request(1);
+    await first.settle(requestId, 5);
+    await env.DB.prepare("DELETE FROM sessions WHERE id = ?").bind(first.name).run();
+
+    const session = await openAISession();
+    const refused = await session.request();
+    expect(refused.granted).toBe(false);
     expect(refused.message).toContain("today's $5.00");
     expect(await session.notes()).toEqual([]);
 
     await setLimit(6);
-    expect(await (await session.ask({ use: "api_key" })).json()).toMatchObject({ granted: true });
+    expect(await session.request()).toMatchObject({ granted: true });
+
+    // Yesterday's use doesn't count today.
+    await env.DB.prepare(
+      "UPDATE model_provider_api_key_fallback_requests SET day_index = day_index - 1"
+    ).run();
+    expect((await readSettings()).spentTodayUsd).toBe(0);
+  });
+
+  it("does not let requests that arrive together pass on the same total", async () => {
+    await seedOpenAI();
+    await setLimit(3);
+    const session = await openAISession();
+    const answers = await Promise.all(Array.from({ length: 8 }, () => session.request(1)));
+    expect(answers.filter((answer) => answer.granted)).toHaveLength(3);
   });
 
   it("refuses sessions that do not run on a connected account", async () => {
     await seedOpenAI();
     await setLimit(5);
     const session = await openAISession("api_key");
-    const response = await session.ask({ use: "api_key" });
+    const response = await session.ask({ type: "request_key" });
     expect(response.status).toBe(409);
     expect(await response.text()).not.toContain("sk-fallback-secret");
   });
@@ -205,7 +211,7 @@ describe("API key fallback", () => {
   it("refuses other providers and people without permission", async () => {
     await seedOpenAI();
     const session = await openAISession();
-    expect((await session.ask({ use: "api_key" }, "xai")).status).toBe(400);
+    expect((await session.ask({ type: "request_key" }, "xai")).status).toBe(400);
     const viewer = await serviceFetch(SETTINGS, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },

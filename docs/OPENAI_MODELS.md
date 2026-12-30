@@ -88,8 +88,9 @@ key fallback** in the OpenAI card. The card needs a connected ChatGPT account an
   account.
 - **Daily limit:** all sessions share it, per UTC day, and the card shows today's use. It is checked
   before every model request. Requests that are already running still finish, so the total can end
-  slightly above the limit. Cost is Open-Inspect's own estimate from catalog prices, so also keep a
-  budget on the key's project at OpenAI.
+  slightly above the limit. A running or interrupted request counts at an estimate until its cost is
+  known. Costs come from catalog prices, not from OpenAI's bill, so also keep a budget on the key's
+  project at OpenAI. Deleting a session doesn't free up what it used.
 - **Going back:** the account is tried again at its reset, and at least once an hour before that in
   case it is available early.
 - **Who it covers:** OpenCode sessions, including automations and integrations. Codex sessions still
@@ -112,9 +113,10 @@ material.
 
 The API key fallback is granted the same way. When ChatGPT answers that the usage limit is reached,
 the runtime plugin asks `POST /sessions/:id/provider-auth/openai/api-key-fallback` before each
-request it sends with the key. The control plane checks the daily limit, records the switch on the
-session, and only then returns the default API key, so a session whose account never reaches its
-limit never receives it.
+request it sends with the key. The control plane checks the daily limit and reserves the request's
+estimated cost in one step, records the switch on the session, and only then returns the default API
+key, so a session whose account never reaches its limit never receives it. The plugin reports what a
+request cost before it asks for the next one.
 
 Children inherit their parent's pinned provider authentication. Disabling or archiving an account
 blocks future broker calls, but an access token already issued to a running sandbox remains usable

@@ -117,6 +117,7 @@ import { resolveSessionRepoId } from "./repo-id-resolution";
 import { createScheduler } from "../scheduler/factory";
 import { PresenceService } from "./presence-service";
 import { SessionMessageQueue } from "./message-queue";
+import { ApiKeyFallbackRepository } from "./api-key-fallback-repository";
 import { ApiKeyFallbackService } from "./api-key-fallback-service";
 import { SessionBudgetService } from "./budget-service";
 import { ExecutionStopCoordinator } from "./execution-stop-coordinator";
@@ -845,7 +846,7 @@ export function createSessionRuntime(platform: SessionPlatform, env: Env): Sessi
     Date.now()
   );
   const apiKeyFallbackHandler = new ApiKeyFallbackHandler(
-    new ApiKeyFallbackService(sessionCoreRepository, (message) =>
+    new ApiKeyFallbackService(new ApiKeyFallbackRepository(sql), (message) =>
       recordSessionWarning(eventRepository, messenger, message, generateId(), {
         scope: "provider",
         messageId: messageRepository.getProcessingMessage()?.id,

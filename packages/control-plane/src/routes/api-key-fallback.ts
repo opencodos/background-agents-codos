@@ -3,9 +3,9 @@
  *
  * `/model-provider-account-defaults/:provider/api-key-fallback` reads and sets the daily amount;
  * `POST /sessions/:id/provider-auth/:provider/api-key-fallback` is the sandbox's side. The sandbox
- * asks before every request it sends with the key, so turning the fallback off or reaching the
- * daily amount stops the next request, not a later session. The key leaves the control plane only
- * on a grant, with Cache-Control: no-store.
+ * asks before every request it sends with the key and reports what each one cost, so turning the
+ * fallback off or reaching the daily amount stops the next request, not a later session. The key
+ * leaves the control plane only on a grant, with Cache-Control: no-store.
  */
 
 import { Hono } from "hono";
@@ -15,6 +15,7 @@ import {
   type ApiKeyFallbackStatus,
 } from "@open-inspect/shared/types/provider-accounts";
 import { z } from "zod";
+import { generateId } from "../auth/crypto";
 import { ApiKeyFallbackStore } from "../db/api-key-fallback";
 import { readProviderApiKey } from "../db/provider-api-keys";
 import { SessionIndexStore } from "../db/session-index";
@@ -22,6 +23,7 @@ import { createLogger } from "../logger";
 import { credentialFieldsToEnv } from "../model-providers/credential-env";
 import { admit, dispatch } from "../routing/admit";
 import type { ControlPlaneHonoEnv } from "../routing/hono-env";
+import type { ApiKeyFallbackSwitch } from "../session/api-key-fallback-service";
 import { SessionInternalPaths } from "../session/contracts";
 import type { SessionRuntimeClient } from "../session/runtime-client";
 import type { Env } from "../types";
@@ -42,12 +44,25 @@ const logger = createLogger("router:api-key-fallback");
 /** The one provider whose runtime can move a running turn between an account and an API key. */
 const FALLBACK_PROVIDER = "openai";
 
-const sandboxRequestSchema = z.discriminatedUnion("use", [
+/** What an unpriced request counts for: a model missing from the catalog must not run for free. */
+const UNPRICED_REQUEST_USD = 1;
+
+const usdSchema = z.number().nonnegative().nullable().default(null);
+const sandboxRequestSchema = z.discriminatedUnion("type", [
+  /** Before each request on the key; `estimateUsd` is reserved until its cost is reported. */
   z.strictObject({
-    use: z.literal("api_key"),
+    type: z.literal("request_key"),
     resetsAt: z.number().int().positive().nullable().default(null),
+    estimateUsd: usdSchema,
   }),
-  z.strictObject({ use: z.literal("subscription") }),
+  /** What a granted request cost. */
+  z.strictObject({
+    type: z.literal("settle"),
+    requestId: z.string().min(1).max(64),
+    costUsd: z.number().nonnegative(),
+  }),
+  /** The connected account answers again. */
+  z.strictObject({ type: z.literal("account_restored") }),
 ]);
 
 export const apiKeyFallbackRoutes = new Hono<ControlPlaneHonoEnv>();
@@ -58,7 +73,7 @@ async function readStatus(ctx: RequestContext): Promise<ApiKeyFallbackStatus> {
   const store = new ApiKeyFallbackStore(ctx.db);
   const [dailyLimitUsd, spentTodayUsd] = await Promise.all([
     store.getDailyLimit(FALLBACK_PROVIDER),
-    store.getSpentToday(),
+    store.getSpentToday(FALLBACK_PROVIDER),
   ]);
   return { dailyLimitUsd, spentTodayUsd };
 }
@@ -130,13 +145,18 @@ async function handleSandboxRequest(
   if (params.provider !== FALLBACK_PROVIDER) return error("Unsupported provider", 400);
   const body = await parseBody(request, sandboxRequestSchema, "Invalid fallback request");
   if (body instanceof Response) return body;
-  const report = () =>
+  const store = new ApiKeyFallbackStore(ctx.db);
+  const recordSwitch = (report: ApiKeyFallbackSwitch) =>
     ctx.sessionRuntime.fetch(sessionId, SessionInternalPaths.apiKeyFallback, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify(report),
     });
-  if (body.use === "subscription") return report();
+  if (body.type === "settle") {
+    await store.settle(body.requestId, sessionId, body.costUsd);
+    return json({ ok: true });
+  }
+  if (body.type === "account_restored") return recordSwitch({ to: "account" });
 
   const binding = await new SessionIndexStore(ctx.db).getProviderAuthForProvider(
     sessionId,
@@ -146,7 +166,6 @@ async function handleSandboxRequest(
     return error("Session does not use a connected provider account", 409);
   }
 
-  const { dailyLimitUsd, spentTodayUsd } = await readStatus(ctx);
   const refuse = (reason: string, message: string | null) => {
     logger.info("api_key_fallback.refused", {
       event: "api_key_fallback.refused",
@@ -155,14 +174,9 @@ async function handleSandboxRequest(
     });
     return json({ granted: false, message });
   };
+  const dailyLimitUsd = await store.getDailyLimit(FALLBACK_PROVIDER);
   // Without a message the sandbox shows the provider's own usage-limit error, as with no fallback.
   if (dailyLimitUsd === null) return refuse("off", null);
-  if (spentTodayUsd >= dailyLimitUsd) {
-    return refuse(
-      "daily_limit",
-      `ChatGPT usage limit reached, and today's $${dailyLimitUsd.toFixed(2)} for the OpenAI API key fallback is used up. Raise it under Settings > Model Providers, or wait for the ChatGPT limit to reset.`
-    );
-  }
   const apiKey = await readApiKey(env, ctx);
   if (!apiKey) {
     return refuse(
@@ -170,17 +184,36 @@ async function handleSandboxRequest(
       "ChatGPT usage limit reached, and there is no usable OpenAI API key to fall back to. Add one under Settings > Model Providers."
     );
   }
-  // Recorded before the key is handed out: cost on the key must not go unbooked.
-  const recorded = await report();
-  if (!recorded.ok) return error("Could not record the API key fallback", 503);
+  const requestId = generateId();
+  const reserved = await store.reserve({
+    id: requestId,
+    provider: FALLBACK_PROVIDER,
+    sessionId,
+    reservedUsd: body.estimateUsd ?? UNPRICED_REQUEST_USD,
+  });
+  if (!reserved) {
+    return refuse(
+      "daily_limit",
+      `ChatGPT usage limit reached, and today's $${dailyLimitUsd.toFixed(2)} for the OpenAI API key fallback is used up. Raise it under Settings > Model Providers, or wait for the ChatGPT limit to reset.`
+    );
+  }
+  // The timeline must say which login a run used, so no key goes out unrecorded.
+  const recorded = await recordSwitch({
+    to: "api_key",
+    sandboxId: ctx.principal.sandboxId ?? "",
+    resetsAt: body.resetsAt,
+  });
+  if (!recorded.ok) {
+    await store.settle(requestId, sessionId, 0);
+    return error("Could not record the API key fallback", 503);
+  }
   logger.info("api_key_fallback.granted", {
     event: "api_key_fallback.granted",
     session_id: sessionId,
     provider_account_id: binding.providerAccountId,
-    spent_today_usd: spentTodayUsd,
-    daily_limit_usd: dailyLimitUsd,
+    fallback_request_id: requestId,
   });
-  return json({ granted: true, apiKey });
+  return json({ granted: true, apiKey, requestId });
 }
 
 apiKeyFallbackRoutes.post(

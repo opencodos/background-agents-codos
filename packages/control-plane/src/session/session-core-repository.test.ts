@@ -44,8 +44,8 @@ describe("SessionCoreRepository daily cost", () => {
 
     expect(total).toBe(3.75);
     expect(repository.listDailyCosts()).toEqual([
-      { dayIndex: DAY, costUsd: 1.75, apiKeyFallbackCostUsd: 0 },
-      { dayIndex: DAY + 2, costUsd: 2, apiKeyFallbackCostUsd: 0 },
+      { dayIndex: DAY, costUsd: 1.75 },
+      { dayIndex: DAY + 2, costUsd: 2 },
     ]);
   });
 

@@ -110,9 +110,12 @@ const MINUTE_MS = 60_000;
 // How long to stay on the key before trying the login again. A login can come
 // back before its announced reset (bought credits, an early reset), and trying
 // costs one refused request, so a long limit is checked every hour.
-const LIMIT_MIN_MS = MINUTE_MS;
 const LIMIT_MAX_MS = 60 * MINUTE_MS;
 const LIMIT_UNKNOWN_MS = 15 * MINUTE_MS;
+const SETTLE_ATTEMPTS = 3;
+// For the first estimate of a request, before one has shown what they cost.
+const CHARACTERS_PER_TOKEN = 4;
+const ASSUMED_OUTPUT_TOKENS = 2_000;
 
 /** The usage-limit error in a refused response, or null for any other refusal. */
 export async function usageLimit(response, now = Date.now()) {
@@ -130,7 +133,7 @@ export async function usageLimit(response, now = Date.now()) {
 
 export function limitedUntil(resetsAt, now = Date.now()) {
   if (resetsAt === null) return now + LIMIT_UNKNOWN_MS;
-  return now + Math.min(Math.max(resetsAt - now, LIMIT_MIN_MS), LIMIT_MAX_MS);
+  return Math.min(resetsAt, now + LIMIT_MAX_MS);
 }
 
 async function errorBody(response) {
@@ -175,7 +178,63 @@ function encryptedContents(body) {
     .filter((value) => typeof value === "string");
 }
 
-/** Ask the control plane for the API key, or tell it the login serves again. */
+/** Prices are per model and service tier: a catalog lists a model's faster tiers as extra models. */
+export function priceKey(model, serviceTier) {
+  return `${model}|${serviceTier ?? ""}`;
+}
+
+const bodyPriceKey = (body) => priceKey(body.model, body.service_tier);
+
+/** What a response's usage costs at catalog prices, as OpenCode computes it; null without a price. */
+export function usageCost(usage, prices) {
+  const input = usage?.input_tokens ?? 0;
+  const price =
+    prices
+      ?.filter((entry) => entry.tier?.type === "context" && input > entry.tier.size)
+      .toSorted((a, b) => b.tier.size - a.tier.size)[0] ?? prices?.find((entry) => !entry.tier);
+  if (!price) return null;
+  const read = usage?.input_tokens_details?.cached_tokens ?? 0;
+  const write = usage?.input_tokens_details?.cache_write_tokens ?? 0;
+  const total =
+    Math.max(0, input - read - write) * price.input +
+    read * price.cache.read +
+    write * price.cache.write +
+    (usage?.output_tokens ?? 0) * price.output;
+  return total / 1e6;
+}
+
+/** The response, reporting its usage as the event that carries it passes through. */
+function withUsage(response, onUsage) {
+  if (!response.body) return response;
+  const decoder = new TextDecoder();
+  let rest = "";
+  const read = (text) => {
+    const lines = (rest + text).split("\n");
+    rest = lines.pop();
+    for (const line of lines) {
+      if (!line.startsWith("data:") || !line.includes('"usage"')) continue;
+      try {
+        const event = JSON.parse(line.slice(5));
+        const ended = ["response.completed", "response.incomplete", "response.failed"];
+        if (ended.includes(event.type) && event.response?.usage) onUsage(event.response.usage);
+      } catch {
+        // Not an event this reads.
+      }
+    }
+  };
+  const body = response.body.pipeThrough(
+    new TransformStream({
+      transform(chunk, controller) {
+        read(decoder.decode(chunk, { stream: true }));
+        controller.enqueue(chunk);
+      },
+      flush: () => read("\n"),
+    })
+  );
+  return new Response(body, { status: response.status, headers: response.headers });
+}
+
+/** The control plane's side of the fallback: grants, costs and switches. */
 export async function requestFallback(body, env = process.env, fetchImpl = fetch) {
   const response = await fetchImpl(
     `${env.CONTROL_PLANE_URL}/sessions/${encodeURIComponent(sessionId(env))}/provider-auth/openai/api-key-fallback`,
@@ -231,20 +290,25 @@ function refusal(message) {
 /**
  * Hooks that carry a turn on with the API key while the login is at its limit.
  *
- * The control plane is asked before every request made with the key, so turning
- * the fallback off or reaching the daily limit takes effect at the next request.
- * Any failure here leaves the login's own answer in place.
+ * The control plane is asked before every request made with the key and told what
+ * each one cost before the next, so turning the fallback off or reaching the
+ * daily limit takes effect at the next request. A request whose cost can't be
+ * told (interrupted, or no report got through) keeps counting at its estimate.
+ * Any failure to get the key leaves the login's own answer in place.
  */
 export function openAIFallback({
   env = process.env,
   fetchImpl = (...args) => fetch(...args),
   now = () => Date.now(),
+  prices = new Map(),
 } = {}) {
   let until = 0;
   let resetsAt = null;
-  // The control plane books cost on the key until told the login serves again,
+  // The timeline says the run is on the key until told the login serves again,
   // and a restarted sandbox does not know which of the two it left behind.
   let loginReported = false;
+  const lastCosts = new Map();
+  const settling = new Set();
   // Encrypted reasoning the other organization could not read.
   const foreign = new Set();
   // Responses the request hook supplied, which did not come from the login.
@@ -254,9 +318,42 @@ export function openAIFallback({
     event.response = response;
   };
 
-  const authorize = async () => {
+  const settle = (requestId, costUsd) => {
+    const report = (async () => {
+      for (let attempt = 1; attempt <= SETTLE_ATTEMPTS; attempt++) {
+        try {
+          await requestFallback({ type: "settle", requestId, costUsd }, env, fetchImpl);
+          return;
+        } catch (error) {
+          console.warn(`[openinspect] ${error?.message ?? error}`);
+        }
+      }
+    })();
+    settling.add(report);
+    void report.finally(() => settling.delete(report));
+  };
+
+  const estimate = (body) => {
+    const last = lastCosts.get(bodyPriceKey(body));
+    if (last !== undefined) return last;
+    // Nothing is cached for the key yet, so the first request pays for all its input.
+    return usageCost(
+      {
+        input_tokens: Math.ceil(JSON.stringify(body).length / CHARACTERS_PER_TOKEN),
+        output_tokens: ASSUMED_OUTPUT_TOKENS,
+      },
+      prices.get(bodyPriceKey(body))
+    );
+  };
+
+  const authorize = async (body) => {
+    await Promise.all(settling);
     try {
-      return await requestFallback({ use: "api_key", resetsAt }, env, fetchImpl);
+      return await requestFallback(
+        { type: "request_key", resetsAt, estimateUsd: estimate(body) },
+        env,
+        fetchImpl
+      );
     } catch (error) {
       console.warn(`[openinspect] ${error?.message ?? error}`);
       return null;
@@ -272,16 +369,27 @@ export function openAIFallback({
     return stripped ? send(stripped) : response;
   };
 
-  const sendWithKey = async (body, apiKey, signal) => {
-    const send = (payload) => fetchImpl(keyRequest(payload, apiKey, signal));
+  const sendWithKey = async (body, grant, signal) => {
+    const send = (payload) => fetchImpl(keyRequest(payload, grant.apiKey, signal));
     const first = withoutForeignReasoning(body, foreign) ?? body;
+    let response;
     try {
-      return await resendWithoutForeign(await send(first), first, send);
+      response = await resendWithoutForeign(await send(first), first, send);
     } catch (error) {
       // OpenCode retries a 503, which asks for the key again.
       const message = `OpenAI API request failed: ${error?.message ?? error}`;
       return Response.json({ error: { message } }, { status: 503 });
     }
+    if (!response.ok) {
+      settle(grant.requestId, 0);
+      return response;
+    }
+    return withUsage(response, (usage) => {
+      const cost = usageCost(usage, prices.get(bodyPriceKey(body)));
+      if (cost === null) return;
+      lastCosts.set(bodyPriceKey(body), cost);
+      settle(grant.requestId, cost);
+    });
   };
 
   return {
@@ -290,9 +398,9 @@ export function openAIFallback({
       const body = await readBody(event.request);
       if (!body) return;
       if (now() < until) {
-        const grant = await authorize();
+        const grant = await authorize(body);
         if (grant?.granted) {
-          supply(event, await sendWithKey(body, grant.apiKey, event.request.signal));
+          supply(event, await sendWithKey(body, grant, event.request.signal));
           return;
         }
         // No key: let the login answer, which may serve again before its reset.
@@ -309,11 +417,11 @@ export function openAIFallback({
         const body = await readBody(event.request);
         if (!body) return;
         resetsAt = limit.resetsAt;
-        const grant = await authorize();
+        const grant = await authorize(body);
         if (grant?.granted) {
           until = limitedUntil(resetsAt, now());
           loginReported = false;
-          event.response = await sendWithKey(body, grant.apiKey, event.request.signal);
+          event.response = await sendWithKey(body, grant, event.request.signal);
         } else if (grant?.message) {
           event.response = refusal(grant.message);
         }
@@ -331,7 +439,7 @@ export function openAIFallback({
       }
       if (event.response.ok && !loginReported && now() >= until) {
         loginReported = true;
-        requestFallback({ use: "subscription" }, env, fetchImpl).catch(() => {
+        requestFallback({ type: "account_restored" }, env, fetchImpl).catch(() => {
           loginReported = false;
         });
       }
@@ -369,9 +477,13 @@ export default {
       // OpenCode zeroes ChatGPT-plan prices because the subscription pays.
       // Sessions still report the catalog price as the usage's API-equivalent
       // cost, as they did on OpenCode 1.x.
+      const prices = new Map();
       await ctx.model.transform((models) => {
         const catalog = models.provider.get("openai")?.models;
         if (!catalog) return;
+        for (const [id, model] of catalog) {
+          prices.set(priceKey(model.modelID ?? id, model.body?.service_tier), model.cost);
+        }
         for (const model of models.list("openai")) {
           const cost = catalog.get(model.id)?.cost;
           if (cost) models.update("openai", model.id, (draft) => void (draft.cost = cost));
@@ -392,7 +504,7 @@ export default {
             draft.settings = { ...draft.settings, transport: "http" };
           });
         });
-        const fallback = openAIFallback();
+        const fallback = openAIFallback({ prices });
         await ctx.session.hook("http.request", fallback.request, { providerID: "openai" });
         await ctx.session.hook("http.response", fallback.response, { providerID: "openai" });
       }
