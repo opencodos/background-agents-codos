@@ -102,7 +102,7 @@ function stores(account: ModelProviderAccount | null = providerAccount()): {
       list: vi.fn(async () => []),
       getById: vi.fn(async () => account),
       getLifecycleSnapshot: vi.fn(async () =>
-        account ? { account, lifecycleVersion: 0, externalUserId: null } : null
+        account ? { account, lifecycleVersion: 0, externalUserId: "user-a" } : null
       ),
       findByExternalIdentity: vi.fn(async () => null),
       updateDetails: vi.fn(async () => true),
@@ -428,6 +428,7 @@ describe("ModelProviderAccountService", () => {
           connect: {
             credential: { refreshToken: "rotated-secret", accessToken: "new-access" },
             externalAccountId: "acct-1",
+            externalUserId: "user-a",
             accessTokenExpiresAt: 3_000,
           },
         }),
@@ -446,6 +447,7 @@ describe("ModelProviderAccountService", () => {
         providerAccountId: ACCOUNT_ID,
         expectedCredentialVersion: 1,
         externalAccountId: "acct-1",
+        externalUserId: "user-a",
         status: "active",
         actorId: "user-1",
       })
@@ -569,11 +571,6 @@ describe("ModelProviderAccountService", () => {
   it("refuses to reconnect an account that belongs to another person", async () => {
     const account = providerAccount();
     const store = stores(account);
-    vi.mocked(store.accounts.getLifecycleSnapshot).mockResolvedValue({
-      account,
-      lifecycleVersion: 0,
-      externalUserId: "user-a",
-    });
     const service = createService(
       store,
       new ModelProviderAccountAdapterRegistry([

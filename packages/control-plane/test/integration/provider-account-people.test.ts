@@ -172,12 +172,15 @@ describe("ChatGPT accounts of people in one workspace", () => {
     expect(await refreshTokenOf(earlier)).toBe("earlier-secret");
   });
 
-  it("treats the workspace as the identity when no person is named", async () => {
-    await connect({}, "first-secret");
-    await connect({}, "second-secret");
-
+  it("matches a login that names no user only on the same email", async () => {
+    await connect({ metadata: ada.metadata }, "ada-secret");
+    await connect({ metadata: ada.metadata }, "ada-secret-2");
     const [account, ...others] = await accounts().list("openai");
     expect(others).toEqual([]);
-    expect(await refreshTokenOf(account.id)).toBe("second-secret");
+
+    await expect(connect({ metadata: grace.metadata }, "grace-secret")).rejects.toThrow();
+    await expect(connect({}, "unknown-secret")).rejects.toThrow();
+    await expect(connect({}, "unknown-secret", account.id)).rejects.toThrow("could not be matched");
+    expect(await refreshTokenOf(account.id)).toBe("ada-secret-2");
   });
 });

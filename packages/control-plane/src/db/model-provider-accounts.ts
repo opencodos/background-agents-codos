@@ -99,35 +99,35 @@ function sameEmail(left: string | undefined, right: string | undefined): boolean
   return left !== undefined && left.toLowerCase() === right?.toLowerCase();
 }
 
+/** Providers whose external account ID names a workspace that several people share. */
+const SHARED_ACCOUNT_ID_PROVIDERS: ReadonlySet<ModelProviderId> = new Set(["openai"]);
+
 /**
- * Whether a connection comes from the person whose login the account holds. Two user IDs settle it.
- * When only one side has a user ID, as with accounts connected before it was recorded, it takes the
- * same email on both. When neither has one, the external account ID already identifies the login.
+ * Whether a connection comes from the person whose login the account holds. For most providers the
+ * external account ID already settles that. Where it names a shared workspace, two user IDs settle
+ * it, and when either is missing it takes the same email on both.
  */
 export function isSameProviderAccountPerson(
   snapshot: ModelProviderAccountLifecycleSnapshot,
   person: ProviderAccountPerson
 ): boolean {
+  if (!SHARED_ACCOUNT_ID_PROVIDERS.has(snapshot.account.provider)) return true;
   if (snapshot.externalUserId && person.externalUserId) {
     return snapshot.externalUserId === person.externalUserId;
   }
-  if (!snapshot.externalUserId && !person.externalUserId) return true;
   return sameEmail(snapshot.account.metadata?.email, person.metadata?.email);
 }
 
 /**
- * Pick the account a connection belongs to among those sharing its external account ID, preferring
- * the one recorded under the same user ID (or, like the connection, under none).
+ * Pick the account a connection belongs to among those sharing its external account ID. The same
+ * user ID wins over the same email.
  */
 function selectByPerson(
   snapshots: ModelProviderAccountLifecycleSnapshot[],
   person: ProviderAccountPerson
 ): ModelProviderAccountLifecycleSnapshot | null {
-  return (
-    snapshots.find((snapshot) => snapshot.externalUserId === (person.externalUserId ?? null)) ??
-    snapshots.find((snapshot) => isSameProviderAccountPerson(snapshot, person)) ??
-    null
-  );
+  const samePerson = snapshots.filter((snapshot) => isSameProviderAccountPerson(snapshot, person));
+  return samePerson.find((snapshot) => snapshot.externalUserId) ?? samePerson[0] ?? null;
 }
 
 function toAccount(row: AccountRow): ModelProviderAccount {
