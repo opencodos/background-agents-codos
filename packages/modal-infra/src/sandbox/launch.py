@@ -227,6 +227,8 @@ class SandboxLauncher:
             "timeout": config.timeout_seconds,
             "workdir": "/workspace",
             "env": env_vars,
+            # Lets an agent sign in to a cloud account that trusts this Modal app, with no stored key.
+            "include_oidc_identity_token": True,
             **launch_kwargs(docker),
         }
         if tunnels.exposed_ports:

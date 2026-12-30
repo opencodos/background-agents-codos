@@ -56,6 +56,14 @@ the constant, and run the image build on staging before production. Setting
 The in-sandbox runtime (entrypoint supervisor, control-plane bridge, shared types) lives in
 `packages/sandbox-runtime`.
 
+#### Cloud sign-in without a stored key
+
+Each session sandbox gets a signed Modal identity token in `MODAL_IDENTITY_TOKEN`. A cloud account can be set up to
+trust it, for example through Google Cloud workload identity federation, so an agent can sign in without a key. See
+[Modal's OIDC guide](https://modal.com/docs/guide/oidc-integration). The token names the workspace, environment and
+app, not the session or automation, so whatever trusts it trusts every session of this deployment. It lasts 48 hours
+and isn't renewed.
+
 ### Auth (`sandbox_runtime.auth`)
 
 Provided by `packages/sandbox-runtime/src/sandbox_runtime/auth/`:
