@@ -864,8 +864,11 @@ export function ProviderAccountsSettings() {
             </p>
           </div>
         )}
-        {status.id === "openai" && providerAccounts.length > 0 && apiKeyRows.length > 0 && (
-          <ApiKeyFallbackSetting canManage={canManage} />
+        {status.id === "openai" && (
+          <ApiKeyFallbackSetting
+            canManage={canManage}
+            available={providerAccounts.length > 0 && apiKeyRows.length > 0}
+          />
         )}
         {showActions && (
           <div className="flex flex-wrap items-center gap-2 border-t border-border-muted p-4">

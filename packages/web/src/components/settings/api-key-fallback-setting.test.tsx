@@ -23,7 +23,7 @@ describe("ApiKeyFallbackSetting", () => {
 
   it("suggests no amount while off, and needs one to turn on", async () => {
     status = { dailyLimitUsd: null, spentTodayUsd: 0 };
-    render(<ApiKeyFallbackSetting canManage />);
+    render(<ApiKeyFallbackSetting canManage available />);
     const turnOn = screen.getByRole<HTMLButtonElement>("button", { name: "Turn on" });
     expect((limitInput() as HTMLInputElement).value).toBe("");
     expect(turnOn.disabled).toBe(true);
@@ -36,7 +36,7 @@ describe("ApiKeyFallbackSetting", () => {
 
   it("shows today's spend and turns off", async () => {
     status = { dailyLimitUsd: 25, spentTodayUsd: 3.456 };
-    render(<ApiKeyFallbackSetting canManage />);
+    render(<ApiKeyFallbackSetting canManage available />);
     expect(screen.getByText(/\$3\.46 of \$25\.00 used today/)).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: "Turn off" }));
     await waitFor(() => expect(setDailyLimit).toHaveBeenCalledWith(null));
@@ -44,8 +44,17 @@ describe("ApiKeyFallbackSetting", () => {
 
   it("is read-only without permission to manage provider accounts", () => {
     status = { dailyLimitUsd: 25, spentTodayUsd: 0 };
-    render(<ApiKeyFallbackSetting canManage={false} />);
+    render(<ApiKeyFallbackSetting canManage={false} available />);
     expect(screen.queryByRole("button")).toBeNull();
     expect(screen.getByText("On")).toBeTruthy();
+  });
+
+  it("hides without an account and a key, unless a limit is still set", () => {
+    status = { dailyLimitUsd: null, spentTodayUsd: 0 };
+    const { rerender } = render(<ApiKeyFallbackSetting canManage available={false} />);
+    expect(screen.queryByText("API key fallback")).toBeNull();
+    status = { dailyLimitUsd: 25, spentTodayUsd: 0 };
+    rerender(<ApiKeyFallbackSetting canManage available={false} />);
+    expect(screen.getByRole("button", { name: "Turn off" })).toBeTruthy();
   });
 });

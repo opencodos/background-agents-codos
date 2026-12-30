@@ -308,7 +308,13 @@ export function openAIFallback({
   // and a restarted sandbox does not know which of the two it left behind.
   let loginReported = false;
   const lastCosts = new Map();
-  const settling = new Set();
+  // Reports on their way. The next request for the key waits for them, so they
+  // can't arrive after it.
+  const reporting = new Set();
+  const track = (report) => {
+    reporting.add(report);
+    void report.finally(() => reporting.delete(report));
+  };
   // Encrypted reasoning the other organization could not read.
   const foreign = new Set();
   // Responses the request hook supplied, which did not come from the login.
@@ -319,7 +325,7 @@ export function openAIFallback({
   };
 
   const settle = (requestId, costUsd) => {
-    const report = (async () => {
+    const report = async () => {
       for (let attempt = 1; attempt <= SETTLE_ATTEMPTS; attempt++) {
         try {
           await requestFallback({ type: "settle", requestId, costUsd }, env, fetchImpl);
@@ -328,9 +334,8 @@ export function openAIFallback({
           console.warn(`[openinspect] ${error?.message ?? error}`);
         }
       }
-    })();
-    settling.add(report);
-    void report.finally(() => settling.delete(report));
+    };
+    track(report());
   };
 
   const estimate = (body) => {
@@ -347,7 +352,7 @@ export function openAIFallback({
   };
 
   const authorize = async (body) => {
-    await Promise.all(settling);
+    await Promise.all(reporting);
     try {
       return await requestFallback(
         { type: "request_key", resetsAt, estimateUsd: estimate(body) },
@@ -439,9 +444,11 @@ export function openAIFallback({
       }
       if (event.response.ok && !loginReported && now() >= until) {
         loginReported = true;
-        requestFallback({ type: "account_restored" }, env, fetchImpl).catch(() => {
-          loginReported = false;
-        });
+        track(
+          requestFallback({ type: "account_restored" }, env, fetchImpl).catch(() => {
+            loginReported = false;
+          })
+        );
       }
     },
   };

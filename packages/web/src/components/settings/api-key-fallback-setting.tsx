@@ -8,18 +8,28 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { useApiKeyFallback } from "@/hooks/use-api-key-fallback";
 
-/** What a ChatGPT account's sessions do at its usage limit: stop, or carry on with the API key. */
-export function ApiKeyFallbackSetting({ canManage }: { canManage: boolean }) {
+/**
+ * What a ChatGPT account's sessions do at its usage limit: stop, or carry on with the API key.
+ * `available` says both are connected. A limit that is set shows either way, so that it can't take
+ * effect unseen when a key or an account is connected again.
+ */
+export function ApiKeyFallbackSetting({
+  canManage,
+  available,
+}: {
+  canManage: boolean;
+  available: boolean;
+}) {
   const { status, error, setDailyLimit } = useApiKeyFallback();
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
-  if (error) {
+  if (error && available) {
     return <p className="p-4 text-xs text-warning">Could not load the API key fallback setting.</p>;
   }
-  if (!status) return null;
+  const on = status !== undefined && status.dailyLimitUsd !== null;
+  if (!status || (!available && !on)) return null;
 
-  const on = status.dailyLimitUsd !== null;
   const value = draft ?? status.dailyLimitUsd?.toString() ?? "";
   const limit = Number(value);
   const valid = value.trim() !== "" && limit > 0 && limit <= API_KEY_FALLBACK_MAX_DAILY_LIMIT_USD;

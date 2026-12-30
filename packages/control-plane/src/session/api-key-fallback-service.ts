@@ -19,13 +19,13 @@ export class ApiKeyFallbackService {
     const previous = this.repository.getSandboxId();
     if (report.to === "account") {
       if (previous === null) return;
-      this.repository.setSandboxId(null);
       this.note("This run is back on the ChatGPT account.");
+      this.repository.setSandboxId(null);
       return;
     }
     // A replaced sandbox can't report that it went back to the account, so its switch is over.
     if (previous === report.sandboxId) return;
-    this.repository.setSandboxId(report.sandboxId);
+    // Noted before it is remembered: if the note fails, the next report writes it.
     this.note(
       `ChatGPT usage limit reached. This run continues on the OpenAI API key, billed at API prices, ${
         report.resetsAt === null
@@ -33,6 +33,7 @@ export class ApiKeyFallbackService {
           : `until the limit resets (${formatReset(report.resetsAt)}).`
       }`
     );
+    this.repository.setSandboxId(report.sandboxId);
   }
 }
 

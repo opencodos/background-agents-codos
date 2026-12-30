@@ -98,7 +98,8 @@ key fallback** in the OpenAI card. The card needs a connected ChatGPT account an
   their next sandbox; turning it off applies from the next request.
 - **Conversation history:** the account and the key belong to different OpenAI organizations, which
   can't read each other's encrypted reasoning. Messages and tool results carry over, and the earlier
-  hidden reasoning is left out.
+  hidden reasoning is left out. If OpenCode has already compacted the conversation into an encrypted
+  summary, OpenAI may refuse it, and the run then stops as it would without the fallback.
 
 ---
 
