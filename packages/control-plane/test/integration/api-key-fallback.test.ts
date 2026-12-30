@@ -191,6 +191,20 @@ describe("API key fallback", () => {
     expect((await readSettings()).spentTodayUsd).toBe(0);
   });
 
+  it("books costs that come with a request before judging it", async () => {
+    await seedOpenAI();
+    await setLimit(5);
+    const session = await openAISession();
+    const { requestId } = await session.request(1);
+    const answer = await session.ask({
+      type: "request_key",
+      estimateUsd: 1,
+      costs: [{ requestId, costUsd: 5 }],
+    });
+    expect(await answer.json()).toMatchObject({ granted: false });
+    expect((await readSettings()).spentTodayUsd).toBe(5);
+  });
+
   it("does not let requests that arrive together pass on the same total", async () => {
     await seedOpenAI();
     await setLimit(3);

@@ -176,7 +176,13 @@ const PRICES = [
   { tier: { type: "context", size: 1000 }, input: 4, output: 15, cache: { read: 0.2, write: 5 } },
 ];
 
-function lab({ grant = { granted: true, apiKey: "sk-key" }, chatgpt, openai, prices } = {}) {
+function lab({
+  grant = { granted: true, apiKey: "sk-key" },
+  chatgpt,
+  openai,
+  prices,
+  settleFails,
+} = {}) {
   let requests = 0;
   let now = NOW;
   const control = [];
@@ -195,6 +201,7 @@ function lab({ grant = { granted: true, apiKey: "sk-key" }, chatgpt, openai, pri
         const body = JSON.parse(init.body);
         control.push(body);
         if (!grant) return new Response("down", { status: 503 });
+        if (body.type === "settle" && settleFails) return new Response("down", { status: 503 });
         if (body.type !== "request_key") return Response.json({ ok: true });
         return Response.json(grant.granted ? { ...grant, requestId: `r${++requests}` } : grant);
       }
@@ -259,7 +266,7 @@ test("carries a refused request on with the key, and goes back after the reset",
   assert.equal(await (await run.ask()).text(), "key");
   assert.equal(run.sent.at(-1).url, OPENAI);
   assert.equal(run.sent.length, 3);
-  const asked = { type: "request_key", resetsAt: NOW + 30 * MINUTE, estimateUsd: null };
+  const asked = { type: "request_key", resetsAt: NOW + 30 * MINUTE, estimateUsd: null, costs: [] };
   assert.deepEqual(run.control, [asked, asked]);
 
   limited = false;
@@ -339,7 +346,7 @@ test("tells what each request cost before asking for the next", async () => {
   assert.ok(run.control[0].estimateUsd > 0.02);
   assert.deepEqual(run.control.slice(1), [
     { type: "settle", requestId: "r1", costUsd: cost },
-    { type: "request_key", resetsAt: NOW + 30 * MINUTE, estimateUsd: cost },
+    { type: "request_key", resetsAt: NOW + 30 * MINUTE, estimateUsd: cost, costs: [] },
   ]);
 });
 
@@ -354,6 +361,21 @@ test("a request OpenAI refuses costs nothing, and an unfinished one keeps its es
     run.control.filter(({ type }) => type === "settle"),
     [{ type: "settle", requestId: "r1", costUsd: 0 }]
   );
+});
+
+test("a cost that couldn't be reported goes with the next request", async () => {
+  const run = lab({
+    chatgpt: () => limitReached(),
+    openai: () => new Response("bad", { status: 500 }),
+    settleFails: true,
+  });
+  for (let i = 0; i < 3; i++) await run.ask();
+  const costs = run.control.filter(({ type }) => type === "request_key").map((body) => body.costs);
+  assert.deepEqual(costs, [
+    [],
+    [{ requestId: "r1", costUsd: 0 }],
+    [{ requestId: "r2", costUsd: 0 }],
+  ]);
 });
 
 test("reports a failed connection to OpenAI as retryable", async () => {

@@ -48,19 +48,23 @@ const FALLBACK_PROVIDER = "openai";
 const UNPRICED_REQUEST_USD = 1;
 
 const usdSchema = z.number().nonnegative().nullable().default(null);
+const requestCostSchema = z.strictObject({
+  requestId: z.string().min(1).max(64),
+  costUsd: z.number().nonnegative(),
+});
 const sandboxRequestSchema = z.discriminatedUnion("type", [
-  /** Before each request on the key; `estimateUsd` is reserved until its cost is reported. */
+  /**
+   * Before each request on the key; `estimateUsd` is reserved until its cost is reported. `costs`
+   * are earlier requests whose `settle` got no answer, booked before this one is judged.
+   */
   z.strictObject({
     type: z.literal("request_key"),
     resetsAt: z.number().int().positive().nullable().default(null),
     estimateUsd: usdSchema,
+    costs: z.array(requestCostSchema).default([]),
   }),
   /** What a granted request cost. */
-  z.strictObject({
-    type: z.literal("settle"),
-    requestId: z.string().min(1).max(64),
-    costUsd: z.number().nonnegative(),
-  }),
+  requestCostSchema.extend({ type: z.literal("settle") }),
   /** The connected account answers again. */
   z.strictObject({ type: z.literal("account_restored") }),
 ]);
@@ -157,6 +161,9 @@ async function handleSandboxRequest(
     return json({ ok: true });
   }
   if (body.type === "account_restored") return recordSwitch({ to: "account" });
+  for (const { requestId, costUsd } of body.costs) {
+    await store.settle(requestId, sessionId, costUsd);
+  }
 
   const binding = await new SessionIndexStore(ctx.db).getProviderAuthForProvider(
     sessionId,

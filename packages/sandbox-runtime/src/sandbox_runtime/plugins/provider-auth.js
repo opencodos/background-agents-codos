@@ -112,7 +112,6 @@ const MINUTE_MS = 60_000;
 // costs one refused request, so a long limit is checked every hour.
 const LIMIT_MAX_MS = 60 * MINUTE_MS;
 const LIMIT_UNKNOWN_MS = 15 * MINUTE_MS;
-const SETTLE_ATTEMPTS = 3;
 // For the first estimate of a request, before one has shown what they cost.
 const CHARACTERS_PER_TOKEN = 4;
 const ASSUMED_OUTPUT_TOKENS = 2_000;
@@ -293,7 +292,7 @@ function refusal(message) {
  * The control plane is asked before every request made with the key and told what
  * each one cost before the next, so turning the fallback off or reaching the
  * daily limit takes effect at the next request. A request whose cost can't be
- * told (interrupted, or no report got through) keeps counting at its estimate.
+ * told (interrupted, or the sandbox ended first) keeps counting at its estimate.
  * Any failure to get the key leaves the login's own answer in place.
  */
 export function openAIFallback({
@@ -324,18 +323,17 @@ export function openAIFallback({
     event.response = response;
   };
 
+  // Costs the control plane hasn't confirmed. The next request for the key
+  // carries them, so it can't be granted against an estimate already outrun.
+  const unsettled = new Map();
   const settle = (requestId, costUsd) => {
-    const report = async () => {
-      for (let attempt = 1; attempt <= SETTLE_ATTEMPTS; attempt++) {
-        try {
-          await requestFallback({ type: "settle", requestId, costUsd }, env, fetchImpl);
-          return;
-        } catch (error) {
-          console.warn(`[openinspect] ${error?.message ?? error}`);
-        }
-      }
-    };
-    track(report());
+    unsettled.set(requestId, costUsd);
+    track(
+      requestFallback({ type: "settle", requestId, costUsd }, env, fetchImpl).then(
+        () => unsettled.delete(requestId),
+        (error) => console.warn(`[openinspect] ${error?.message ?? error}`)
+      )
+    );
   };
 
   const estimate = (body) => {
@@ -353,12 +351,15 @@ export function openAIFallback({
 
   const authorize = async (body) => {
     await Promise.all(reporting);
+    const costs = [...unsettled].map(([requestId, costUsd]) => ({ requestId, costUsd }));
     try {
-      return await requestFallback(
-        { type: "request_key", resetsAt, estimateUsd: estimate(body) },
+      const answer = await requestFallback(
+        { type: "request_key", resetsAt, estimateUsd: estimate(body), costs },
         env,
         fetchImpl
       );
+      for (const { requestId } of costs) unsettled.delete(requestId);
+      return answer;
     } catch (error) {
       console.warn(`[openinspect] ${error?.message ?? error}`);
       return null;
