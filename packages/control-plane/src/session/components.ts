@@ -117,6 +117,7 @@ import { resolveSessionRepoId } from "./repo-id-resolution";
 import { createScheduler } from "../scheduler/factory";
 import { PresenceService } from "./presence-service";
 import { SessionMessageQueue } from "./message-queue";
+import { ApiKeyFallbackService } from "./api-key-fallback-service";
 import { SessionBudgetService } from "./budget-service";
 import { ExecutionStopCoordinator } from "./execution-stop-coordinator";
 import { MessageFailureService } from "./message-failure-service";
@@ -142,6 +143,7 @@ import { SandboxBootstrapHandler } from "./http/handlers/sandbox-bootstrap.handl
 import { AttachmentsHandler } from "./http/handlers/attachments.handler";
 import { WsTokenHandler } from "./http/handlers/ws-token.handler";
 import { SessionLifecycleHandler } from "./http/handlers/session-lifecycle.handler";
+import { ApiKeyFallbackHandler } from "./http/handlers/api-key-fallback.handler";
 import { SessionBudgetHandler } from "./http/handlers/session-budget.handler";
 import { PullRequestHandler } from "./http/handlers/pull-request.handler";
 import { ParticipantsHandler } from "./http/handlers/participants.handler";
@@ -842,6 +844,14 @@ export function createSessionRuntime(platform: SessionPlatform, env: Env): Sessi
   const sessionBudgetHandler = new SessionBudgetHandler(sessionCoreRepository, budgetService, () =>
     Date.now()
   );
+  const apiKeyFallbackHandler = new ApiKeyFallbackHandler(
+    new ApiKeyFallbackService(sessionCoreRepository, (message) =>
+      recordSessionWarning(eventRepository, messenger, message, generateId(), {
+        scope: "provider",
+        messageId: messageRepository.getProcessingMessage()?.id,
+      })
+    )
+  );
 
   const prCreationClaims = new PullRequestCreationClaims();
   const pullRequestHandler = new PullRequestHandler(
@@ -1024,6 +1034,7 @@ export function createSessionRuntime(platform: SessionPlatform, env: Env): Sessi
     wsToken: (request, _url, requestLog) => wsTokenHandler.generateWsToken(request, requestLog),
     updateTitle: (request) => sessionLifecycleHandler.updateTitle(request),
     budget: (request) => sessionBudgetHandler.update(request),
+    apiKeyFallback: (request) => apiKeyFallbackHandler.record(request),
     archive: () => sessionLifecycleHandler.archive(),
     unarchive: () => sessionLifecycleHandler.unarchive(),
     retireSandbox: () => sessionLifecycleHandler.retireSandbox(),

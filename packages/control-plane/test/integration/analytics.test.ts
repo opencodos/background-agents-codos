@@ -1528,7 +1528,11 @@ describe("Analytics API", () => {
         activeDurationMs: 0,
         messageCount: 0,
         prCount: 0,
-        dailyCosts: session.days.map(([dayIndex, costUsd]) => ({ dayIndex, costUsd })),
+        dailyCosts: session.days.map(([dayIndex, costUsd]) => ({
+          dayIndex,
+          costUsd,
+          apiKeyFallbackCostUsd: 0,
+        })),
         dailyTurnOutcomes: [],
         failedTurns: [],
       });

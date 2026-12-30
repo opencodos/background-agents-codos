@@ -191,10 +191,15 @@ export class SessionStatusService {
    * settles nothing. The turn decides, not the session: a budget stop leaves a
    * queued prompt that keeps the session `active` but cannot dispatch, so no
    * later settle would cover the step. A step of the processing turn waits
-   * for the next settle.
+   * for the next settle, unless it ran on the API key fallback: the fallback's
+   * daily limit is checked against the index while turns are running.
    */
   refreshMetricsAfterStep(messageId: string | null): void {
-    if (messageId !== null && this.messageRepository.getMessageStatus(messageId) === "processing") {
+    if (
+      messageId !== null &&
+      this.messageRepository.getMessageStatus(messageId) === "processing" &&
+      !this.repository.isApiKeyFallbackActive()
+    ) {
       return;
     }
     const session = this.repository.getSession();

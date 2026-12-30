@@ -44,6 +44,7 @@ export interface SessionInternalRouteHandlers {
   wsToken: SessionInternalRouteHandler;
   updateTitle: SessionInternalRouteHandler;
   budget: SessionInternalRouteHandler;
+  apiKeyFallback: SessionInternalRouteHandler;
   archive: SessionInternalRouteHandler;
   unarchive: SessionInternalRouteHandler;
   retireSandbox: SessionInternalRouteHandler;
@@ -123,6 +124,11 @@ export function createSessionInternalRoutes(
     { method: "POST", path: SessionInternalPaths.wsToken, handler: handlers.wsToken },
     { method: "POST", path: SessionInternalPaths.updateTitle, handler: handlers.updateTitle },
     { method: "POST", path: SessionInternalPaths.budget, handler: handlers.budget },
+    {
+      method: "POST",
+      path: SessionInternalPaths.apiKeyFallback,
+      handler: handlers.apiKeyFallback,
+    },
     { method: "POST", path: SessionInternalPaths.archive, handler: handlers.archive },
     { method: "POST", path: SessionInternalPaths.unarchive, handler: handlers.unarchive },
     { method: "POST", path: SessionInternalPaths.retireSandbox, handler: handlers.retireSandbox },

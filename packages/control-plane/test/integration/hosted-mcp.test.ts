@@ -478,7 +478,7 @@ describe("hosted MCP analytics", () => {
       reasoningTokens: 0,
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
-      dailyCosts: [{ dayIndex, costUsd: 4 }],
+      dailyCosts: [{ dayIndex, costUsd: 4, apiKeyFallbackCostUsd: 0 }],
       dailyTurnOutcomes: [{ dayIndex, turns: 4, failedTurns: 1, failedCostUsd: 1 }],
       failedTurns: [
         {

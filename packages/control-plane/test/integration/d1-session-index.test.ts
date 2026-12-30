@@ -659,7 +659,7 @@ describe("D1 SessionIndexStore", () => {
       reasoningTokens: 0,
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
-      dailyCosts: [{ dayIndex: 20_000, costUsd: 1 }],
+      dailyCosts: [{ dayIndex: 20_000, costUsd: 1, apiKeyFallbackCostUsd: 0.25 }],
       dailyTurnOutcomes: [],
       failedTurns: [],
     });
@@ -710,6 +710,7 @@ describe("D1 SessionIndexStore", () => {
     const manyDays = Array.from({ length: 120 }, (_, offset) => ({
       dayIndex: 19_000 + offset,
       costUsd: 0.5,
+      apiKeyFallbackCostUsd: 0,
     }));
 
     await store.updateMetrics("session-daily-costs", {
@@ -725,8 +726,8 @@ describe("D1 SessionIndexStore", () => {
       ...metrics,
       totalCost: 3,
       dailyCosts: [
-        { dayIndex: 20_000, costUsd: 1 },
-        { dayIndex: 20_001, costUsd: 2 },
+        { dayIndex: 20_000, costUsd: 1, apiKeyFallbackCostUsd: 0 },
+        { dayIndex: 20_001, costUsd: 2, apiKeyFallbackCostUsd: 0 },
       ],
     });
     expect(await readDays()).toEqual([
@@ -763,8 +764,8 @@ describe("D1 SessionIndexStore", () => {
       cacheReadTokens: 0,
       cacheWriteTokens: 0,
       dailyCosts: [
-        { dayIndex: 20_000, costUsd: 1 },
-        { dayIndex: 20_001, costUsd: 2 },
+        { dayIndex: 20_000, costUsd: 1, apiKeyFallbackCostUsd: 0 },
+        { dayIndex: 20_001, costUsd: 2, apiKeyFallbackCostUsd: 0 },
       ],
     };
     const manyFailures = Array.from({ length: 30 }, (_, index) => ({

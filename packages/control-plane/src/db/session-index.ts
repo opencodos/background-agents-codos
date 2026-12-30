@@ -58,6 +58,8 @@ const SESSION_ID_BINDS_PER_SESSION_ROW_INSERT = 2;
 export interface SessionDailyCost {
   dayIndex: number;
   costUsd: number;
+  /** The part of `costUsd` that ran on the API key while the account was at its limit. */
+  apiKeyFallbackCostUsd: number;
 }
 
 /** Turns that finished on one UTC day, and those of them that failed. */
@@ -86,12 +88,24 @@ export function mergeSessionDailyUsage(
   const day = (dayIndex: number) => {
     let usage = days.get(dayIndex);
     if (!usage) {
-      usage = { dayIndex, costUsd: 0, turns: 0, failedTurns: 0, failedCostUsd: 0 };
+      usage = {
+        dayIndex,
+        costUsd: 0,
+        apiKeyFallbackCostUsd: 0,
+        turns: 0,
+        failedTurns: 0,
+        failedCostUsd: 0,
+      };
       days.set(dayIndex, usage);
     }
     return usage;
   };
-  for (const cost of costs) day(cost.dayIndex).costUsd = cost.costUsd;
+  for (const cost of costs) {
+    Object.assign(day(cost.dayIndex), {
+      costUsd: cost.costUsd,
+      apiKeyFallbackCostUsd: cost.apiKeyFallbackCostUsd,
+    });
+  }
   for (const outcome of turns) {
     Object.assign(day(outcome.dayIndex), {
       turns: outcome.turns,
@@ -851,10 +865,18 @@ export class SessionIndexStore {
       ...this.prepareSessionRowInserts(
         id,
         "session_usage_daily",
-        ["day_index", "cost_usd", "turns", "failed_turns", "failed_cost_usd"],
+        [
+          "day_index",
+          "cost_usd",
+          "api_key_fallback_cost_usd",
+          "turns",
+          "failed_turns",
+          "failed_cost_usd",
+        ],
         mergeSessionDailyUsage(metrics.dailyCosts, metrics.dailyTurnOutcomes).map((day) => [
           day.dayIndex,
           day.costUsd,
+          day.apiKeyFallbackCostUsd,
           day.turns,
           day.failedTurns,
           day.failedCostUsd,

@@ -5,6 +5,9 @@ import plugin, {
   REFRESH_PLACEHOLDER,
   brokeredCredential,
   fetchAccessToken,
+  limitedUntil,
+  openAIFallback,
+  usageLimit,
 } from "../src/sandbox_runtime/plugins/provider-auth.js";
 
 const ENV = {
@@ -148,5 +151,232 @@ test("restores ChatGPT catalog prices and sends the brokered account", async () 
   } finally {
     process.env = previous;
     globalThis.fetch = originalFetch;
+  }
+});
+
+const CHATGPT = "https://chatgpt.com/backend-api/codex/responses";
+const OPENAI = "https://api.openai.com/v1/responses";
+const NOW = 1_800_000_000_000;
+const MINUTE = 60_000;
+
+const limitReached = (resetsAt = NOW + 30 * MINUTE) =>
+  Response.json(
+    { error: { type: "usage_limit_reached", message: "limit", resets_at: resetsAt / 1000 } },
+    { status: 429 }
+  );
+const foreignReasoning = () =>
+  Response.json({ error: { code: "invalid_encrypted_content" } }, { status: 400 });
+
+/** One OpenCode model request: the hooks around what the ChatGPT backend answers. */
+function lab({ grant = { granted: true, apiKey: "sk-key" }, chatgpt, openai } = {}) {
+  let now = NOW;
+  const control = [];
+  const sent = [];
+  const hooks = openAIFallback({
+    env: ENV,
+    now: () => now,
+    fetchImpl: async (input, init) => {
+      if (typeof input === "string") {
+        assert.equal(
+          input,
+          "https://cp.example/sessions/session-1/provider-auth/openai/api-key-fallback"
+        );
+        assert.equal(init.headers.Authorization, "Bearer sandbox-token");
+        control.push(JSON.parse(init.body));
+        return grant ? Response.json(grant) : new Response("down", { status: 503 });
+      }
+      const body = await input.json();
+      sent.push({ url: input.url, auth: input.headers.get("authorization"), input: body.input });
+      return input.url === OPENAI ? (openai?.(body) ?? new Response("key")) : chatgpt(body);
+    },
+  });
+  return {
+    control,
+    sent,
+    advance: (ms) => (now += ms),
+    async ask(input = [{ type: "message", role: "user" }]) {
+      const event = {
+        request: new Request(CHATGPT, {
+          method: "POST",
+          headers: { authorization: "Bearer chatgpt-token", "chatgpt-account-id": "acct-1" },
+          body: JSON.stringify({ model: "gpt", input }),
+        }),
+        response: undefined,
+      };
+      await hooks.request(event);
+      if (!event.response) {
+        const body = await event.request.clone().json();
+        sent.push({ url: event.request.url, input: body.input });
+        event.response = chatgpt(body);
+      }
+      await hooks.response(event);
+      return event.response;
+    },
+  };
+}
+
+test("reads a usage limit and its reset, and nothing else, from a refusal", async () => {
+  assert.deepEqual(await usageLimit(limitReached(NOW + MINUTE), NOW), { resetsAt: NOW + MINUTE });
+  assert.deepEqual(await usageLimit(limitReached(NOW - MINUTE), NOW), { resetsAt: null });
+  const rateLimited = Response.json({ error: { type: "rate_limit_exceeded" } }, { status: 429 });
+  assert.equal(await usageLimit(rateLimited, NOW), null);
+  assert.equal(await usageLimit(new Response("busy", { status: 429 }), NOW), null);
+});
+
+test("tries the login again at its reset, within an hour", () => {
+  assert.equal(limitedUntil(NOW + 30 * MINUTE, NOW), NOW + 30 * MINUTE);
+  assert.equal(limitedUntil(NOW + 1000, NOW), NOW + MINUTE);
+  assert.equal(limitedUntil(NOW + 5 * 24 * 60 * MINUTE, NOW), NOW + 60 * MINUTE);
+  assert.equal(limitedUntil(null, NOW), NOW + 15 * MINUTE);
+});
+
+test("carries a refused request on with the key, and goes back after the reset", async () => {
+  let limited = true;
+  const run = lab({ chatgpt: () => (limited ? limitReached() : new Response("login")) });
+
+  assert.equal(await (await run.ask()).text(), "key");
+  assert.deepEqual(
+    run.sent.map(({ url, auth }) => [url, auth]),
+    [
+      [CHATGPT, undefined],
+      [OPENAI, "Bearer sk-key"],
+    ]
+  );
+  // While the limit holds, the login is not asked, but the control plane is.
+  assert.equal(await (await run.ask()).text(), "key");
+  assert.equal(run.sent.at(-1).url, OPENAI);
+  assert.equal(run.sent.length, 3);
+  assert.deepEqual(run.control, [
+    { use: "api_key", resetsAt: NOW + 30 * MINUTE },
+    { use: "api_key", resetsAt: NOW + 30 * MINUTE },
+  ]);
+
+  limited = false;
+  run.advance(31 * MINUTE);
+  assert.equal(await (await run.ask()).text(), "login");
+  await run.ask();
+  assert.deepEqual(run.control.slice(2), [{ use: "subscription" }]);
+});
+
+test("moves requests that were already on their way when another one hit the limit", async () => {
+  const run = lab({ chatgpt: () => limitReached() });
+  const answers = await Promise.all([run.ask(), run.ask()]);
+  assert.deepEqual(await Promise.all(answers.map((answer) => answer.text())), ["key", "key"]);
+});
+
+test("stops with the control plane's reason when the key is refused", async () => {
+  const run = lab({
+    grant: { granted: false, message: "today's $5.00 is used up" },
+    chatgpt: () => limitReached(),
+  });
+  const response = await run.ask();
+  assert.equal(response.status, 429);
+  assert.equal((await response.json()).error.message, "today's $5.00 is used up");
+  assert.deepEqual(
+    run.sent.map(({ url }) => url),
+    [CHATGPT]
+  );
+});
+
+test("leaves the login's own answer when the fallback is off or unreachable", async () => {
+  for (const grant of [{ granted: false, message: null }, null]) {
+    const response = await lab({ grant, chatgpt: () => limitReached() }).ask();
+    assert.equal((await response.json()).error.message, "limit");
+  }
+});
+
+test("does not treat the key's own rate limit as the login's", async () => {
+  const run = lab({ chatgpt: () => limitReached(), openai: () => limitReached() });
+  assert.equal((await run.ask()).status, 429);
+  assert.equal((await run.ask()).status, 429);
+  assert.deepEqual(
+    run.sent.map(({ url }) => url),
+    [CHATGPT, OPENAI, OPENAI]
+  );
+});
+
+test("reports a failed connection to OpenAI as retryable", async () => {
+  const run = lab({
+    chatgpt: () => limitReached(),
+    openai: () => {
+      throw new Error("connection reset");
+    },
+  });
+  assert.equal((await run.ask()).status, 503);
+});
+
+test("drops reasoning the other organization encrypted, both ways", async () => {
+  const has = (body, owner) =>
+    body.input.some((item) => item.encrypted_content?.startsWith(`${owner}:`));
+  let limited = true;
+  const run = lab({
+    chatgpt: (body) =>
+      limited ? limitReached() : has(body, "key") ? foreignReasoning() : new Response("login"),
+    openai: (body) => (has(body, "login") ? foreignReasoning() : new Response("key")),
+  });
+  const history = [
+    { type: "message", role: "user" },
+    { type: "reasoning", id: "rs_1", encrypted_content: "login:1" },
+    { type: "function_call", id: "fc_1", call_id: "call_1" },
+    { type: "function_call_output", call_id: "call_1" },
+  ];
+  assert.equal(await (await run.ask(history)).text(), "key");
+  assert.deepEqual(run.sent.at(-1).input, [
+    { type: "message", role: "user" },
+    { type: "function_call", call_id: "call_1" },
+    { type: "function_call_output", call_id: "call_1" },
+  ]);
+
+  // Known foreign reasoning is left out at once from then on; the key's own is kept.
+  history.push({ type: "reasoning", id: "rs_2", encrypted_content: "key:2" });
+  const before = run.sent.length;
+  assert.equal(await (await run.ask(history)).text(), "key");
+  assert.equal(run.sent.length, before + 1);
+  assert.equal(run.sent.at(-1).input.at(-1).encrypted_content, "key:2");
+
+  limited = false;
+  run.advance(31 * MINUTE);
+  assert.equal(await (await run.ask(history)).text(), "login");
+  assert.equal(
+    run.sent.at(-1).input.some((item) => item.type === "reasoning"),
+    false
+  );
+});
+
+test("passes on the refusal when the history rests on a foreign encrypted summary", async () => {
+  const run = lab({ chatgpt: () => limitReached(), openai: () => foreignReasoning() });
+  const response = await run.ask([{ type: "compaction", encrypted_content: "login:summary" }]);
+  assert.equal(response.status, 400);
+});
+
+test("leaves other requests alone", async () => {
+  const hooks = openAIFallback({ env: ENV, fetchImpl: () => assert.fail("no request expected") });
+  const event = {
+    request: new Request("https://chatgpt.com/backend-api/codex/models"),
+    response: limitReached(),
+  };
+  await hooks.request(event);
+  await hooks.response(event);
+  assert.equal(event.response.status, 429);
+});
+
+test("registers the fallback only when the workspace has it on", async () => {
+  const previous = { ...process.env };
+  try {
+    Object.assign(process.env, ENV, { OPENAI_OAUTH_MANAGED: "1", OPENAI_API_KEY_FALLBACK: "1" });
+    const { ctx, hooks } = fakeContext();
+    const provider = { settings: { transport: "websocket", baseURL: "kept" } };
+    ctx.provider = {
+      transform: async (callback) =>
+        callback({ get: () => provider, update: (_id, update) => update(provider) }),
+    };
+    await plugin.setup(ctx);
+    assert.deepEqual(
+      hooks.map(({ name }) => name),
+      ["model.request", "http.request", "http.response"]
+    );
+    assert.deepEqual(provider.settings, { transport: "http", baseURL: "kept" });
+  } finally {
+    process.env = previous;
   }
 });

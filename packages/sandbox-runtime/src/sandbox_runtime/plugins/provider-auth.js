@@ -9,6 +9,10 @@
  * the credential is within OpenCode's expiry window, OpenCode asks the control
  * plane's token broker instead of the provider.
  *
+ * With the workspace's API key fallback on (OPENAI_API_KEY_FALLBACK), a request
+ * the ChatGPT login refuses at its usage limit is sent again with the OpenAI API
+ * key, so the turn carries on. See `openAIFallback`.
+ *
  * Plain module, no imports: OpenCode loads `export default { id, setup }`.
  */
 
@@ -99,6 +103,242 @@ export function managedProviders(env = process.env) {
   return MANAGED_PROVIDERS.filter((entry) => env[entry.marker]);
 }
 
+const FALLBACK_MARKER = "OPENAI_API_KEY_FALLBACK";
+const OPENAI_API_ORIGIN = "https://api.openai.com";
+const OPENAI_RESPONSES_URL = `${OPENAI_API_ORIGIN}/v1/responses`;
+const MINUTE_MS = 60_000;
+// How long to stay on the key before trying the login again. A login can come
+// back before its announced reset (bought credits, an early reset), and trying
+// costs one refused request, so a long limit is checked every hour.
+const LIMIT_MIN_MS = MINUTE_MS;
+const LIMIT_MAX_MS = 60 * MINUTE_MS;
+const LIMIT_UNKNOWN_MS = 15 * MINUTE_MS;
+
+/** The usage-limit error in a refused response, or null for any other refusal. */
+export async function usageLimit(response, now = Date.now()) {
+  if (response.status !== 429) return null;
+  const error = await errorBody(response);
+  if (error?.type !== "usage_limit_reached" && error?.code !== "usage_limit_reached") return null;
+  const resetsAt =
+    typeof error.resets_at === "number"
+      ? error.resets_at * 1000
+      : typeof error.resets_in_seconds === "number"
+        ? now + error.resets_in_seconds * 1000
+        : null;
+  return { resetsAt: Number.isFinite(resetsAt) && resetsAt > now ? Math.round(resetsAt) : null };
+}
+
+export function limitedUntil(resetsAt, now = Date.now()) {
+  if (resetsAt === null) return now + LIMIT_UNKNOWN_MS;
+  return now + Math.min(Math.max(resetsAt - now, LIMIT_MIN_MS), LIMIT_MAX_MS);
+}
+
+async function errorBody(response) {
+  try {
+    return (await response.clone().json())?.error ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The request without reasoning another OpenAI organization encrypted.
+ *
+ * Encrypted reasoning can only be read by the organization that produced it, so
+ * a conversation that moves between the login and the key leaves the earlier
+ * reasoning behind. Items lose their ids too: an id can point at the reasoning
+ * that was dropped. Returns null when nothing was dropped, or when the
+ * conversation rests on an encrypted summary that cannot be left out.
+ */
+export function withoutForeignReasoning(body, foreign) {
+  if (!Array.isArray(body?.input)) return null;
+  if (body.input.some((item) => item?.type === "compaction" && foreign.has(item.encrypted_content)))
+    return null;
+  const kept = body.input.filter(
+    (item) => !(item?.type === "reasoning" && foreign.has(item.encrypted_content))
+  );
+  if (kept.length === body.input.length) return null;
+  return {
+    ...body,
+    input: kept.map((item) => {
+      if (item?.type === "reasoning" || item?.type === "compaction" || !item?.id) return item;
+      const { id: _id, ...rest } = item;
+      return rest;
+    }),
+  };
+}
+
+function encryptedContents(body) {
+  if (!Array.isArray(body?.input)) return [];
+  return body.input
+    .map((item) => item?.encrypted_content)
+    .filter((value) => typeof value === "string");
+}
+
+/** Ask the control plane for the API key, or tell it the login serves again. */
+export async function requestFallback(body, env = process.env, fetchImpl = fetch) {
+  const response = await fetchImpl(
+    `${env.CONTROL_PLANE_URL}/sessions/${encodeURIComponent(sessionId(env))}/provider-auth/openai/api-key-fallback`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${env.SANDBOX_AUTH_TOKEN}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(TOKEN_REQUEST_TIMEOUT_MS),
+    }
+  );
+  if (!response.ok) throw new Error(`API key fallback failed (${response.status})`);
+  return response.json();
+}
+
+function isResponsesRequest(request) {
+  return request.method === "POST" && new URL(request.url).pathname.endsWith("/responses");
+}
+
+async function readBody(request) {
+  // OpenCode may compress what it sends to ChatGPT; a compressed body is left
+  // alone, so the login's own answer stands.
+  if (request.headers.get("content-encoding")) return null;
+  try {
+    return await request.clone().json();
+  } catch {
+    return null;
+  }
+}
+
+function keyRequest(body, apiKey, signal) {
+  return new Request(OPENAI_RESPONSES_URL, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify(body),
+    ...(signal ? { signal } : {}),
+  });
+}
+
+function refusal(message) {
+  return new Response(JSON.stringify({ error: { type: "usage_limit_reached", message } }), {
+    status: 429,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+/**
+ * Hooks that carry a turn on with the API key while the login is at its limit.
+ *
+ * The control plane is asked before every request made with the key, so turning
+ * the fallback off or reaching the daily limit takes effect at the next request.
+ * Any failure here leaves the login's own answer in place.
+ */
+export function openAIFallback({
+  env = process.env,
+  fetchImpl = (...args) => fetch(...args),
+  now = () => Date.now(),
+} = {}) {
+  let until = 0;
+  let resetsAt = null;
+  // The control plane books cost on the key until told the login serves again,
+  // and a restarted sandbox does not know which of the two it left behind.
+  let loginReported = false;
+  // Encrypted reasoning the other organization could not read.
+  const foreign = new Set();
+  // Responses the request hook supplied, which did not come from the login.
+  const supplied = new WeakSet();
+  const supply = (event, response) => {
+    supplied.add(response);
+    event.response = response;
+  };
+
+  const authorize = async () => {
+    try {
+      return await requestFallback({ use: "api_key", resetsAt }, env, fetchImpl);
+    } catch (error) {
+      console.warn(`[openinspect] ${error?.message ?? error}`);
+      return null;
+    }
+  };
+
+  /** Send once more without reasoning the receiving organization rejected. */
+  const resendWithoutForeign = async (response, body, send) => {
+    if (response.status !== 400) return response;
+    if ((await errorBody(response))?.code !== "invalid_encrypted_content") return response;
+    for (const value of encryptedContents(body)) foreign.add(value);
+    const stripped = withoutForeignReasoning(body, foreign);
+    return stripped ? send(stripped) : response;
+  };
+
+  const sendWithKey = async (body, apiKey, signal) => {
+    const send = (payload) => fetchImpl(keyRequest(payload, apiKey, signal));
+    const first = withoutForeignReasoning(body, foreign) ?? body;
+    try {
+      return await resendWithoutForeign(await send(first), first, send);
+    } catch (error) {
+      // OpenCode retries a 503, which asks for the key again.
+      const message = `OpenAI API request failed: ${error?.message ?? error}`;
+      return Response.json({ error: { message } }, { status: 503 });
+    }
+  };
+
+  return {
+    async request(event) {
+      if (!isResponsesRequest(event.request)) return;
+      const body = await readBody(event.request);
+      if (!body) return;
+      if (now() < until) {
+        const grant = await authorize();
+        if (grant?.granted) {
+          supply(event, await sendWithKey(body, grant.apiKey, event.request.signal));
+          return;
+        }
+        // No key: let the login answer, which may serve again before its reset.
+        until = 0;
+      }
+      const stripped = withoutForeignReasoning(body, foreign);
+      if (stripped) event.request = new Request(event.request, { body: JSON.stringify(stripped) });
+    },
+
+    async response(event) {
+      if (supplied.has(event.response) || !isResponsesRequest(event.request)) return;
+      const limit = await usageLimit(event.response, now());
+      if (limit) {
+        const body = await readBody(event.request);
+        if (!body) return;
+        resetsAt = limit.resetsAt;
+        const grant = await authorize();
+        if (grant?.granted) {
+          until = limitedUntil(resetsAt, now());
+          loginReported = false;
+          event.response = await sendWithKey(body, grant.apiKey, event.request.signal);
+        } else if (grant?.message) {
+          event.response = refusal(grant.message);
+        }
+        return;
+      }
+      if (event.response.status === 400) {
+        const body = await readBody(event.request);
+        if (!body) return;
+        const { url, headers, signal } = event.request;
+        event.response = await resendWithoutForeign(event.response, body, (payload) =>
+          fetchImpl(
+            new Request(url, { method: "POST", headers, signal, body: JSON.stringify(payload) })
+          )
+        );
+      }
+      if (event.response.ok && !loginReported && now() >= until) {
+        loginReported = true;
+        requestFallback({ use: "subscription" }, env, fetchImpl).catch(() => {
+          loginReported = false;
+        });
+      }
+    },
+  };
+}
+
 export default {
   id: "openinspect.provider-auth",
   setup: async (ctx) => {
@@ -144,6 +384,18 @@ export default {
         },
         { providerID: "openai" }
       );
+      if (process.env[FALLBACK_MARKER]) {
+        // A refused WebSocket turn ends the run before the HTTP hooks see it.
+        await ctx.provider.transform((providers) => {
+          if (!providers.get("openai")) return;
+          providers.update("openai", (draft) => {
+            draft.settings = { ...draft.settings, transport: "http" };
+          });
+        });
+        const fallback = openAIFallback();
+        await ctx.session.hook("http.request", fallback.request, { providerID: "openai" });
+        await ctx.session.hook("http.response", fallback.response, { providerID: "openai" });
+      }
     }
   },
 };

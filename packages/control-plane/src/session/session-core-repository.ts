@@ -15,7 +15,11 @@ import { MS_PER_DAY } from "../db/utc-day";
 import { z } from "zod";
 
 const sessionCostRowSchema = sessionRowSchema.pick({ total_cost: true });
-const dailyCostRowSchema = z.object({ day_index: z.number().int(), cost_usd: z.number() });
+const dailyCostRowSchema = z.object({
+  day_index: z.number().int(),
+  cost_usd: z.number(),
+  api_key_fallback_cost_usd: z.number(),
+});
 
 /** Data for upserting a session. */
 export interface UpsertSessionData {
@@ -205,24 +209,49 @@ export class SessionCoreRepository {
     if (!parsed.success)
       throw new SessionStorageIntegrityError("Malformed persisted session cost row");
     this.sql.exec(
-      `INSERT INTO session_cost_daily (day_index, cost_usd) VALUES (?, ?)
-       ON CONFLICT (day_index) DO UPDATE SET cost_usd = cost_usd + excluded.cost_usd`,
+      `INSERT INTO session_cost_daily (day_index, cost_usd, api_key_fallback_cost_usd)
+       VALUES (?, ?, ?)
+       ON CONFLICT (day_index) DO UPDATE SET
+         cost_usd = cost_usd + excluded.cost_usd,
+         api_key_fallback_cost_usd =
+           api_key_fallback_cost_usd + excluded.api_key_fallback_cost_usd`,
       Math.floor(updatedAt / MS_PER_DAY),
-      cost
+      cost,
+      this.isApiKeyFallbackActive() ? cost : 0
     );
     return parsed.data.total_cost;
   }
 
   listDailyCosts(): SessionDailyCost[] {
     const rows = this.sql
-      .exec(`SELECT day_index, cost_usd FROM session_cost_daily ORDER BY day_index`)
+      .exec(
+        `SELECT day_index, cost_usd, api_key_fallback_cost_usd
+         FROM session_cost_daily ORDER BY day_index`
+      )
       .toArray();
     return rows.map((row) => {
       const parsed = dailyCostRowSchema.safeParse(row);
       if (!parsed.success)
         throw new SessionStorageIntegrityError("Malformed persisted daily cost row");
-      return { dayIndex: parsed.data.day_index, costUsd: parsed.data.cost_usd };
+      return {
+        dayIndex: parsed.data.day_index,
+        costUsd: parsed.data.cost_usd,
+        apiKeyFallbackCostUsd: parsed.data.api_key_fallback_cost_usd,
+      };
     });
+  }
+
+  /** Whether model requests run on the provider's API key, the account being at its limit. */
+  isApiKeyFallbackActive(): boolean {
+    return this.sql.exec(`SELECT 1 FROM api_key_fallback`).toArray().length > 0;
+  }
+
+  setApiKeyFallbackActive(active: boolean): void {
+    this.sql.exec(
+      active
+        ? `INSERT INTO api_key_fallback (singleton) VALUES (1) ON CONFLICT DO NOTHING`
+        : `DELETE FROM api_key_fallback`
+    );
   }
 
   setSessionBudget(maxCostUsd: number | null, exhausted: boolean, updatedAt: number): void {

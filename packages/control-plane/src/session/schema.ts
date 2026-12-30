@@ -110,7 +110,13 @@ const STEP_USAGE_TABLE_SQL = `CREATE TABLE IF NOT EXISTS step_usage (
 
 const SESSION_COST_DAILY_TABLE_SQL = `CREATE TABLE IF NOT EXISTS session_cost_daily (
   day_index INTEGER PRIMARY KEY,
-  cost_usd REAL NOT NULL
+  cost_usd REAL NOT NULL,
+  api_key_fallback_cost_usd REAL NOT NULL DEFAULT 0
+)`;
+
+/** Its row says the session's model requests run on the provider's API key, not the account. */
+const API_KEY_FALLBACK_TABLE_SQL = `CREATE TABLE IF NOT EXISTS api_key_fallback (
+  singleton INTEGER PRIMARY KEY CHECK (singleton = 1)
 )`;
 
 export const SCHEMA_SQL = `
@@ -885,6 +891,17 @@ export const MIGRATIONS: readonly SchemaMigration[] = [
     run: (sql) => {
       sql.exec(MESSAGE_BATCH_MEMBERS_TABLE_SQL);
       sql.exec(MESSAGE_BATCH_MEMBERS_INDEXES_SQL);
+    },
+  },
+  {
+    id: 63,
+    description: "Book the cost of running on the API key at an account's usage limit",
+    run: (sql) => {
+      sql.exec(API_KEY_FALLBACK_TABLE_SQL);
+      runMigration(
+        sql,
+        "ALTER TABLE session_cost_daily ADD COLUMN api_key_fallback_cost_usd REAL NOT NULL DEFAULT 0"
+      );
     },
   },
 ];
