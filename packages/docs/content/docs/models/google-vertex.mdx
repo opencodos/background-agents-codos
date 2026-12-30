@@ -129,7 +129,7 @@ Roles for keyless access:
 
 This is deploy-side work outside Open-Inspect, and an outline rather than a tested recipe.
 
-1. Create sandboxes with `include_oidc_identity_token=True`. Modal Functions receive an identity token by default, but Sandboxes do not. The token is available as `MODAL_IDENTITY_TOKEN` and, refreshed, at the path in `MODAL_IDENTITY_TOKEN_FILE`.
+1. Session sandboxes get the identity token in `MODAL_IDENTITY_TOKEN`. Modal gives sandboxes no token file, so write it to a file that only the agent's user can read when the sandbox starts. It lasts 48 hours and isn't renewed.
 2. Create a workload identity pool and an OIDC provider in Google Cloud that trusts Modal's issuer, `https://oidc.modal.com`.
 3. Grant `roles/iam.workloadIdentityUser` on the service account to the federated principal.
 4. Generate an `external_account` credential configuration whose credential source is the token file, with `gcloud iam workload-identity-pools create-cred-config`, and put it in the sandbox image or write it at boot.
