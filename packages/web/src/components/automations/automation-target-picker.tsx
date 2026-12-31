@@ -21,6 +21,8 @@ interface AutomationTargetPickerProps {
   loadingEnvironments: boolean;
   multiTargetAllowed: boolean;
   repositoryRequired: boolean;
+  /** Why the current selection cannot be submitted, or "". */
+  error: string;
 }
 
 function getTargetLabel({
@@ -108,6 +110,7 @@ export function AutomationTargetPicker({
   loadingEnvironments,
   multiTargetAllowed,
   repositoryRequired,
+  error,
 }: AutomationTargetPickerProps) {
   const {
     selectedRepoNames,
@@ -198,6 +201,8 @@ export function AutomationTargetPicker({
               type="button"
               className="flex w-full items-center gap-2 rounded-sm border border-border bg-input px-3 py-2 text-sm text-foreground transition hover:border-foreground/20 focus-visible:border-ring focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-ring/40"
               aria-labelledby="automation-repository-configuration-label"
+              aria-invalid={error ? true : undefined}
+              aria-describedby={error ? "automation-repository-configuration-error" : undefined}
             >
               {selectedEnvironmentIds.length > 0 && selectedRepoNames.length === 0 ? (
                 <BoxIcon className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -258,6 +263,14 @@ export function AutomationTargetPicker({
           </PopoverContent>
         </Popover>
         <FieldDescription>{description}</FieldDescription>
+        {error && (
+          <p
+            id="automation-repository-configuration-error"
+            className="mt-1 text-xs text-destructive"
+          >
+            {error}
+          </p>
+        )}
       </div>
 
       {usesSingleRepository && (
