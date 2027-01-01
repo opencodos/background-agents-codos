@@ -27,7 +27,7 @@ import { ChevronDownIcon, ModelIcon } from "@/components/ui/icons";
 import { formatModelNameLower } from "@/lib/format";
 import { getPublicSandboxProvider } from "@/lib/sandbox-provider";
 import { sandboxSettingCapabilities } from "@open-inspect/shared/types/integrations";
-import { FieldDescription } from "./automation-form-field";
+import { FieldDescription, FieldRow } from "@/components/ui/field";
 import { effectiveReasoningEffort, type AutomationAgentDraft } from "./automation-form-policy";
 
 const DEFAULT_REASONING_VALUE = "__default__";
@@ -152,18 +152,15 @@ export function AutomationAgentFields({
           }}
         />
         <FieldDescription>
-          How each run authenticates with its model provider. The agent, model and reasoning effort
-          below depend on this choice; the connection is kept for future runs.
+          How runs authenticate. Decides which agents and models are available.
         </FieldDescription>
       </div>
 
-      <div>
-        <label
-          htmlFor="automation-harness"
-          className="block text-sm font-medium text-foreground mb-1.5"
-        >
-          Agent
-        </label>
+      <FieldRow
+        label="Agent"
+        htmlFor="automation-harness"
+        description="Runs each session. Decides which models are available."
+      >
         <Select
           value={value.harness}
           onValueChange={(harness) => {
@@ -183,11 +180,7 @@ export function AutomationAgentFields({
             ))}
           </SelectContent>
         </Select>
-        <FieldDescription>
-          Agent harness that runs each session this automation creates, among those that can use the
-          connection above. It decides which models are available below.
-        </FieldDescription>
-      </div>
+      </FieldRow>
 
       <div>
         <label
@@ -221,13 +214,11 @@ export function AutomationAgentFields({
         {modelNotice}
       </div>
 
-      <div>
-        <label
-          htmlFor="automation-reasoning-effort"
-          className="block text-sm font-medium text-foreground mb-1.5"
-        >
-          Reasoning Effort
-        </label>
+      <FieldRow
+        label="Reasoning Effort"
+        htmlFor="automation-reasoning-effort"
+        description="How much the model reasons before answering."
+      >
         <Select
           value={reasoningConfig ? reasoningEffort || DEFAULT_REASONING_VALUE : ""}
           onValueChange={(reasoningEffort) =>
@@ -252,20 +243,14 @@ export function AutomationAgentFields({
             ))}
           </SelectContent>
         </Select>
-        <FieldDescription>
-          For models that support it, overrides how much chain-of-thought style reasoning is
-          allowed. &quot;Use model default&quot; leaves the choice to the model.
-        </FieldDescription>
-      </div>
+      </FieldRow>
 
       {supportsTimeBudget && (
-        <div>
-          <label
-            htmlFor="automation-time-budget"
-            className="block text-sm font-medium text-foreground mb-1.5"
-          >
-            Time budget
-          </label>
+        <FieldRow
+          label="Time budget"
+          htmlFor="automation-time-budget"
+          description="Stops a run after this long. Overrides the sandbox timeout."
+        >
           <Select
             value={
               value.sandboxTimeoutMs === null
@@ -291,11 +276,7 @@ export function AutomationAgentFields({
               ))}
             </SelectContent>
           </Select>
-          <FieldDescription>
-            How long each run may work before it is stopped. Replaces the sandbox timeout this
-            automation&apos;s runs would otherwise inherit from their repository or environment.
-          </FieldDescription>
-        </div>
+        </FieldRow>
       )}
     </>
   );

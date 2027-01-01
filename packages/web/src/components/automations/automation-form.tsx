@@ -27,6 +27,7 @@ import {
 } from "@open-inspect/shared/types/automations";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { FieldRow } from "@/components/ui/field";
 import { useAutomationTargets } from "./use-automation-targets";
 import { sameEnvironmentIds } from "./automation-target-selection";
 import { AutomationAgentFields } from "./automation-agent-fields";
@@ -268,7 +269,6 @@ export function AutomationForm({
     onSubmit({ ...formEvaluation.values, ...(mode === "create" ? { teamId } : {}) });
   };
 
-  const repositoryMissing = repositoryRequired && targets.targetCount === 0;
   // A trigger change can leave more targets selected than the new trigger allows. Single-target
   // triggers collapse the selection themselves, so only a multiple selection can stay over.
   const targetLimitError =
@@ -280,15 +280,8 @@ export function AutomationForm({
         ) ?? "")
       : "";
   // A section that holds a field the form cannot be submitted without opens by itself.
-  // Includes a kept model whose provider was disconnected, so its warning is never folded away,
-  // and settled environment selections that block submission.
-  const environmentsBlocking = !environmentsUsable && !loadingEnvironments;
-  const agentSectionForcedOpen =
-    repositoryMissing ||
-    Boolean(targetLimitError) ||
-    Boolean(modelError) ||
-    keptUnconnectedProvider !== null ||
-    environmentsBlocking;
+  // Includes a kept model whose provider was disconnected, so its warning is never folded away.
+  const agentSectionForcedOpen = Boolean(modelError) || keptUnconnectedProvider !== null;
   // Not while teams load: an owner that is only unknown yet needs no attention.
   const sharingSectionForcedOpen = !scopeValid && !scope.loading;
   // Once forced open a section stays open, so it never folds away under the person filling it.
@@ -298,13 +291,7 @@ export function AutomationForm({
   return (
     <form onSubmit={handleSubmit} className="space-y-8">
       <AutomationFormSection title="Overview">
-        <div>
-          <label
-            htmlFor="automation-name"
-            className="block text-sm font-medium text-foreground mb-1.5"
-          >
-            Name
-          </label>
+        <FieldRow label="Name" htmlFor="automation-name">
           <Input
             id="automation-name"
             type="text"
@@ -316,7 +303,7 @@ export function AutomationForm({
             maxLength={MAX_AUTOMATION_NAME_LENGTH}
             required
           />
-        </div>
+        </FieldRow>
       </AutomationFormSection>
 
       <AutomationTriggersSection
@@ -330,6 +317,19 @@ export function AutomationForm({
         conditionErrors={conditionErrors}
       />
 
+      <AutomationFormSection title="Repositories">
+        <AutomationTargetPicker
+          targets={targets}
+          repos={repos}
+          environments={environments}
+          loadingRepos={loadingRepos}
+          loadingEnvironments={loadingEnvironments}
+          multiTargetAllowed={multiRepoAllowed}
+          repositoryRequired={repositoryRequired}
+          error={targetLimitError}
+        />
+      </AutomationFormSection>
+
       <AutomationInstructionsField
         value={instructions}
         triggerType={trigger.type}
@@ -339,21 +339,10 @@ export function AutomationForm({
 
       <div className="border-t border-border-muted">
         <CollapsibleFormSection
-          title="Agent, model & repositories"
+          title="Agent & model"
           open={agentSectionOpen}
           onOpenChange={setAgentSectionOpen}
         >
-          <AutomationTargetPicker
-            targets={targets}
-            repos={repos}
-            environments={environments}
-            loadingRepos={loadingRepos}
-            loadingEnvironments={loadingEnvironments}
-            multiTargetAllowed={multiRepoAllowed}
-            repositoryRequired={repositoryRequired}
-            error={targetLimitError}
-          />
-
           <AutomationAgentFields
             value={agent}
             resolvedModel={resolvedModel}
@@ -373,6 +362,7 @@ export function AutomationForm({
           onOpenChange={setSharingSectionOpen}
         >
           <ResourceTeamField
+            inline
             {...scope}
             teamId={teamId}
             disabled={submitting || mode === "edit"}

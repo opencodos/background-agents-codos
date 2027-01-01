@@ -20,8 +20,9 @@ export const EMPTY_INLINE_PROMPT_OPTIONS: InlinePromptOptions = {};
 export type ParseInlinePromptFlagsResult =
   { ok: true; text: string; options: InlinePromptOptions } | { ok: false; error: string };
 
-const VALUE_FLAG_NAMES = ["model", "reasoning"] as const;
-type FlagName = (typeof VALUE_FLAG_NAMES)[number];
+// A flag name, then ":" or whitespace (or nothing at all), then its value.
+const FLAG_PATTERN = /^!(model|reasoning)(?::|\s+|$)(\S*)/;
+
 const MODE_FLAG_NAMES = ["ask"] as const;
 
 /** Read the valueless `!ask` flag at the start of `text`. */
@@ -30,29 +31,6 @@ function readModeFlag(text: string): { mode: InlinePromptMode; length: number } 
     const flag = `!${mode}`;
     if (text.startsWith(flag) && (text.length === flag.length || /\s/.test(text[flag.length]))) {
       return { mode, length: flag.length };
-    }
-  }
-  return null;
-}
-
-function readFlag(text: string): { name: FlagName; value: string; length: number } | null {
-  for (const name of VALUE_FLAG_NAMES) {
-    const colonPrefix = `!${name}:`;
-    if (text.startsWith(colonPrefix)) {
-      const value = text.slice(colonPrefix.length).match(/^\S*/)?.[0] ?? "";
-      return { name, value, length: colonPrefix.length + value.length };
-    }
-
-    const spacePrefix = `!${name}`;
-    if (text === spacePrefix || text.startsWith(`${spacePrefix} `)) {
-      const afterName = text.slice(spacePrefix.length);
-      const whitespaceLength = afterName.match(/^\s*/)?.[0].length ?? 0;
-      const value = afterName.slice(whitespaceLength).match(/^\S*/)?.[0] ?? "";
-      return {
-        name,
-        value,
-        length: spacePrefix.length + whitespaceLength + value.length,
-      };
     }
   }
   return null;
@@ -80,17 +58,18 @@ export function parseInlinePromptFlags(
       remaining = remaining.slice(modeFlag.length).trimStart();
       continue;
     }
-    const flag = readFlag(remaining);
-    if (!flag) break;
-    if (!flag.value || flag.value.startsWith("!")) {
-      return { ok: false, error: `The !${flag.name} flag requires a value.` };
+    const match = FLAG_PATTERN.exec(remaining);
+    if (!match) break;
+    const [flag, name, value] = match;
+    if (!value || value.startsWith("!")) {
+      return { ok: false, error: `The !${name} flag requires a value.` };
     }
 
-    const field = flag.name === "model" ? "model" : "reasoningEffort";
+    const field = name === "model" ? "model" : "reasoningEffort";
     if (options[field]) {
-      return { ok: false, error: `The !${flag.name} flag can only be specified once.` };
+      return { ok: false, error: `The !${name} flag can only be specified once.` };
     }
-    options[field] = flag.value;
+    options[field] = value;
     remaining = remaining.slice(flag.length).trimStart();
   }
 
