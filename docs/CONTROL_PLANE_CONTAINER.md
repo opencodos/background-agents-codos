@@ -160,9 +160,9 @@ with the existing database's host path. Do not modify a copied database expectin
 
 ### Roll back
 
-Rolling back across a schema change is not supported: an image from before migration `0117` misses
-every setting saved since it ran, including tightened sign-in rules. Deploy a fixed image instead.
-See [rollback and recovery](AUTH.md#rollback-and-recovery) before restoring a backup.
+Rolling back across a schema change is not supported: an image from before migration `0117` cannot
+read a migrated `global.db`. Deploy a fixed image instead. See
+[rollback and recovery](AUTH.md#rollback-and-recovery) before restoring a backup.
 
 ### Recover
 

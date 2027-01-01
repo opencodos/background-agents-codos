@@ -14,10 +14,6 @@
 --
 -- scope_id has no foreign key, so whatever deletes or merges a repository, environment, team,
 -- or user also has to delete or move its rows.
---
--- Fork only: upstream's version of this file also drops the tables it copies from. Here they
--- stay, because migrations run before the new Workers are live and the old ones still read them.
--- A later migration drops them, and the triggers at the end, once no deployed code reads them.
 CREATE TABLE settings (
   scope_type TEXT NOT NULL DEFAULT 'workspace' CHECK (scope_type <> ''),
   scope_id TEXT NOT NULL DEFAULT '',
@@ -49,6 +45,8 @@ FROM workspace_admission_policy
 WHERE revision > 0
   OR rules_json <> '{"allowedGitHubUsers":[],"allowedEmails":[],"allowedEmailDomains":[],"allowedGitHubOrganizations":[]}';
 
+DROP TABLE workspace_admission_policy;
+
 -- model_preferences (0006, 0078) becomes models/enabled_models. The value is copied as is: one
 -- that cannot be read still reads as the default catalog, and the next save replaces it.
 INSERT INTO settings
@@ -62,6 +60,8 @@ SELECT
   updated_at
 FROM model_preferences
 WHERE id = 'global';
+
+DROP TABLE model_preferences;
 
 -- workspace_personal_access_token_policy (0097, 0107, 0108) becomes security/api_access_policy.
 -- The row is required, so the one 0097 seeded carries over even if never edited. It keeps its
@@ -85,6 +85,8 @@ SELECT
 FROM workspace_personal_access_token_policy
 WHERE id = 1;
 
+DROP TABLE workspace_personal_access_token_policy;
+
 -- integration_settings (0007, which also holds `scm`) and its repo and environment overrides
 -- (0007, 0038) become <integration_id>/config at workspace, repo, and environment scope.
 INSERT INTO settings
@@ -106,6 +108,10 @@ SELECT 'environment', environment_id, integration_id, 'config', settings, 1,
   created_at, updated_at
 FROM integration_environment_settings;
 
+DROP TABLE integration_settings;
+DROP TABLE integration_repo_settings;
+DROP TABLE integration_environment_settings;
+
 -- memory_preferences (0084) and keyboard_shortcut_preferences (0067) become user-scoped
 -- preferences. Session queries compare the memory value exactly, so it is a bare boolean.
 INSERT INTO settings
@@ -123,28 +129,5 @@ SELECT 'user', user_id, 'preferences', 'keyboard_shortcuts', shortcuts, 1, updat
   updated_at, user_id
 FROM keyboard_shortcut_preferences;
 
--- Fork only: the old Worker can serve for a while after this copy, and longer if the upload fails.
--- A security rule saved there would be lost when the new Worker takes over, so refuse the save.
-CREATE TRIGGER workspace_admission_policy_moved BEFORE UPDATE ON workspace_admission_policy
-BEGIN
-  SELECT RAISE(ABORT, 'sign-in rules moved to settings');
-END;
-
-CREATE TRIGGER workspace_personal_access_token_policy_moved
-BEFORE UPDATE ON workspace_personal_access_token_policy
-BEGIN
-  SELECT RAISE(ABORT, 'API access policy moved to settings');
-END;
-
--- The previous memory preference store writes via INSERT ... ON CONFLICT, even for edits.
-CREATE TRIGGER memory_preferences_moved BEFORE INSERT ON memory_preferences
-BEGIN
-  SELECT RAISE(ABORT, 'personal memory preferences moved to settings');
-END;
-
--- A legacy user merge cannot carry an opt-out to the survivor's settings row.
-CREATE TRIGGER memory_preferences_opt_out_move BEFORE UPDATE OF user_id ON memory_preferences
-WHEN OLD.include_personal_memories = 0 AND NEW.user_id <> OLD.user_id
-BEGIN
-  SELECT RAISE(ABORT, 'personal memory preferences moved to settings');
-END;
+DROP TABLE memory_preferences;
+DROP TABLE keyboard_shortcut_preferences;

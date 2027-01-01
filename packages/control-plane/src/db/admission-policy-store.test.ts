@@ -68,6 +68,11 @@ describe("AdmissionPolicyStore (Node SQLite)", () => {
     expect(
       sqlite.prepare("SELECT COUNT(*) AS n FROM settings WHERE key = 'admission_rules'").get()
     ).toEqual({ n: 0 });
+    expect(
+      sqlite
+        .prepare("SELECT name FROM sqlite_master WHERE name = 'workspace_admission_policy'")
+        .get()
+    ).toBeUndefined();
     expect((await store.replace({ ...input, before: await store.get() })).status).toBe("applied");
     expect(applyMigrations(sqlite, migrations)).toEqual([]);
     expect(await store.get()).toMatchObject({

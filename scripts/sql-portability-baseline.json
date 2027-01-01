@@ -83,12 +83,6 @@
         "occurrences": ["CREATE TRIGGER", "CREATE TRIGGER"],
         "reason": "Fence private team-default inserts and updates from the previous Worker between migration commit and deployment. New store validation cannot constrain old binaries; SQLite cannot narrow the existing CHECK in place, and rebuilding the referenced teams table risks deleting dependents. A Postgres migration would ALTER the CHECK instead."
       }
-    },
-    "terraform/d1/migrations/0117_settings.sql": {
-      "create-trigger": {
-        "occurrences": ["CREATE TRIGGER", "CREATE TRIGGER", "CREATE TRIGGER", "CREATE TRIGGER"],
-        "reason": "The previous Worker still serves after this migration copies the security policies and personal memory preferences. Only the database can refuse its writes, which the new Worker would never see. Dropped with the old tables."
-      }
     }
   },
   "grandfatheredMigrations": [
