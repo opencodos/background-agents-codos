@@ -94,7 +94,8 @@ Managed rules are the `security` / `admission_rules` row of the generic `setting
 deployment needs no seed. Owners and Administrators can edit them as soon as the backend serves the
 settings routes. The frontend may deploy independently first; missing backend routes show
 unavailable. Migration `0117_settings.sql` carries an edited policy over from the retired
-`workspace_admission_policy` table (keeping its revision) and then drops that table.
+`workspace_admission_policy` table (keeping its revision). The old table stays, unread, until a
+later migration drops it.
 
 ### Policy Safety and Audit
 
@@ -858,19 +859,21 @@ Restore a lost row from a backup.
 read: give a new field a `.default()` in the read schema. Older code may reject the new field (the
 sign-in rules schema rejects unknown fields), so check rollback too.
 
-**Deploying migration `0117` causes a short outage.** It drops `workspace_admission_policy`,
+**Migration `0117` keeps the old tables.** It copies `workspace_admission_policy`,
 `workspace_personal_access_token_policy`, `model_preferences`, the three `integration*_settings`
-tables, `memory_preferences`, and `keyboard_shortcut_preferences`, and migrations run before the
-Workers are uploaded. Until the new Worker is live, sign-in admission, token authentication, and
-session creation fail, and model lists fall back or error. If the upload fails, this lasts until a
-deployment succeeds. Code from before `0117` cannot run against a migrated database.
+tables, `memory_preferences`, and `keyboard_shortcut_preferences` into `settings`. Migrations run
+before the Workers are uploaded, so the previous Worker keeps reading the old tables until the new
+one is live. A setting saved through the previous Worker after the copy is not carried over: save it
+again. This differs from upstream, whose version of the migration drops the tables. Drop them in a
+later migration, once no deployed code reads them.
 
 ### Rollback and Recovery
 
 **Rolling back across a schema change is not supported**, including to any version before migration
-`0117`: older code cannot read a migrated database. Roll forward with a fix instead. If you restore
-a database backup, deploy current code against it, which applies the migrations the backup is
-missing. Everything written after the backup is lost, including settings changes and audit history.
+`0117`: older code reads the old tables, so it misses every setting saved since, including tightened
+sign-in rules. Roll forward with a fix instead. If you restore a database backup, deploy current
+code against it, which applies the migrations the backup is missing. Everything written after the
+backup is lost, including settings changes and audit history.
 
 A frontend-only rollback leaves backend enforcement intact; restore a compatible editor to change
 managed rules.

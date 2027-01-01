@@ -704,7 +704,8 @@ Workspace settings (migration 0117):
   read without it fails, and `0117` may write it at version 0. See `src/db/setting-definitions.ts`
   and `SettingsStore`.
 - `security` / `admission_rules`: the managed sign-in rules. This replaced the single-row
-  `workspace_admission_policy` table (migrations 0093 and 0094), which 0117 migrated and dropped.
+  `workspace_admission_policy` table (migrations 0093 and 0094), which 0117 copied from. The old
+  tables stay, unread, until a later migration drops them.
 - `security` / `api_access_policy`: the API policy. Replaced
   `workspace_personal_access_token_policy`.
 - `models` / `enabled_models`: the enabled model list. Replaced `model_preferences`.
