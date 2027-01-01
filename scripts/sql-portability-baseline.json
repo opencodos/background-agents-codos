@@ -86,8 +86,8 @@
     },
     "terraform/d1/migrations/0117_settings.sql": {
       "create-trigger": {
-        "occurrences": ["CREATE TRIGGER", "CREATE TRIGGER"],
-        "reason": "The previous Worker still serves after this migration copies the security policies. Only the database can refuse its writes, which the new Worker would never see. Dropped with the old tables."
+        "occurrences": ["CREATE TRIGGER", "CREATE TRIGGER", "CREATE TRIGGER", "CREATE TRIGGER"],
+        "reason": "The previous Worker still serves after this migration copies the security policies and personal memory preferences. Only the database can refuse its writes, which the new Worker would never see. Dropped with the old tables."
       }
     }
   },

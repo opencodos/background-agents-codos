@@ -8,6 +8,7 @@ import { DEFAULT_ENABLED_MODELS } from "@open-inspect/shared/models";
 import { z } from "zod";
 import { applyMigrations } from "../node/migrate";
 import { createNodeSqlDatabase } from "../node/sqlite-database";
+import { MemoryPreferenceStore } from "./memory-preferences";
 import type { SqlDatabase } from "./sql-database";
 import {
   ADMISSION_RULES_SETTING,
@@ -468,6 +469,38 @@ describe("SettingsStore (Node SQLite)", () => {
           "moved to settings"
         );
       }
+      old.close();
+    });
+
+    it("rejects legacy memory opt-out saves until the new Worker is live", async () => {
+      const { old } = migrate(`
+        INSERT INTO users (id, created_at, updated_at) VALUES ('new', 1, 1), ('existing', 1, 1);
+        INSERT INTO memory_preferences VALUES ('existing', 1, 1);
+      `);
+      const preferences = new MemoryPreferenceStore(createNodeSqlDatabase(old));
+      const legacySave = old.prepare(`
+        INSERT INTO memory_preferences (user_id, include_personal_memories, updated_at)
+        VALUES (?, 0, 2)
+        ON CONFLICT(user_id) DO UPDATE SET
+          include_personal_memories = excluded.include_personal_memories,
+          updated_at = excluded.updated_at
+      `);
+      for (const userId of ["new", "existing"]) {
+        expect(() => legacySave.run(userId)).toThrow("personal memory preferences moved");
+        await preferences.set(userId, { includePersonalMemories: false });
+        expect(await preferences.get(userId)).toEqual({ includePersonalMemories: false });
+      }
+      old.close();
+    });
+
+    it("rejects transferring a memory opt-out through a legacy user merge", () => {
+      const { old } = migrate(`
+        INSERT INTO users (id, created_at, updated_at) VALUES ('loser', 1, 1), ('survivor', 1, 1);
+        INSERT INTO memory_preferences VALUES ('loser', 0, 1);
+      `);
+      expect(() =>
+        old.exec("UPDATE memory_preferences SET user_id = 'survivor' WHERE user_id = 'loser'")
+      ).toThrow("personal memory preferences moved");
       old.close();
     });
 

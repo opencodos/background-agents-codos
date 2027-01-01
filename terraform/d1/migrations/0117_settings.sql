@@ -135,3 +135,16 @@ BEFORE UPDATE ON workspace_personal_access_token_policy
 BEGIN
   SELECT RAISE(ABORT, 'API access policy moved to settings');
 END;
+
+-- The previous memory preference store writes via INSERT ... ON CONFLICT, even for edits.
+CREATE TRIGGER memory_preferences_moved BEFORE INSERT ON memory_preferences
+BEGIN
+  SELECT RAISE(ABORT, 'personal memory preferences moved to settings');
+END;
+
+-- A legacy user merge cannot carry an opt-out to the survivor's settings row.
+CREATE TRIGGER memory_preferences_opt_out_move BEFORE UPDATE OF user_id ON memory_preferences
+WHEN OLD.include_personal_memories = 0 AND NEW.user_id <> OLD.user_id
+BEGIN
+  SELECT RAISE(ABORT, 'personal memory preferences moved to settings');
+END;
