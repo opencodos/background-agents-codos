@@ -695,16 +695,16 @@ Automations:
   firing-time repository snapshot (`repo_owner/repo_name/repo_id/base_branch`) and the session
   linkage. Firing keys live on the invocation, not the run.
 
-Workspace settings (migration 0115):
+Workspace settings (migration 0117):
 
 - `settings`: one row per setting, keyed by `(scope_type, scope_id, setting_category, key)`, holding
   a JSON `value_json`, a row `version` (starts at 1, advances on every change), `created_at`,
   `updated_at`, and `updated_by_user_id_snapshot`. A setting with no row reads as the default its
   definition names (version 0), except `security` / `api_access_policy`, whose row is required: a
-  read without it fails, and `0115` may write it at version 0. See `src/db/setting-definitions.ts`
+  read without it fails, and `0117` may write it at version 0. See `src/db/setting-definitions.ts`
   and `SettingsStore`.
 - `security` / `admission_rules`: the managed sign-in rules. This replaced the single-row
-  `workspace_admission_policy` table (migrations 0093 and 0094), which 0115 migrated and dropped.
+  `workspace_admission_policy` table (migrations 0093 and 0094), which 0117 migrated and dropped.
 - `security` / `api_access_policy`: the API policy. Replaced
   `workspace_personal_access_token_policy`.
 - `models` / `enabled_models`: the enabled model list. Replaced `model_preferences`.
