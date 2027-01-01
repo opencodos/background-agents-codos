@@ -457,6 +457,20 @@ describe("SettingsStore (Node SQLite)", () => {
       old.close();
     });
 
+    it("keeps the old security policies readable but refuses changes to them", () => {
+      const { old } = migrate("SELECT 1");
+      for (const table of [
+        "workspace_admission_policy",
+        "workspace_personal_access_token_policy",
+      ]) {
+        expect(old.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get()).toEqual({ n: 1 });
+        expect(() => old.exec(`UPDATE ${table} SET revision = revision + 1`)).toThrow(
+          "moved to settings"
+        );
+      }
+      old.close();
+    });
+
     it("carries over enabled models and the API policy with their revisions", async () => {
       const { old, settings } = migrate(`
         INSERT INTO model_preferences (id, enabled_models, updated_at, revision)

@@ -17,7 +17,7 @@
 --
 -- Fork only: upstream's version of this file also drops the tables it copies from. Here they
 -- stay, because migrations run before the new Workers are live and the old ones still read them.
--- A later migration drops them once no deployed code reads them.
+-- A later migration drops them, and the triggers at the end, once no deployed code reads them.
 CREATE TABLE settings (
   scope_type TEXT NOT NULL DEFAULT 'workspace' CHECK (scope_type <> ''),
   scope_id TEXT NOT NULL DEFAULT '',
@@ -122,3 +122,16 @@ INSERT INTO settings
 SELECT 'user', user_id, 'preferences', 'keyboard_shortcuts', shortcuts, 1, updated_at,
   updated_at, user_id
 FROM keyboard_shortcut_preferences;
+
+-- Fork only: the old Worker can serve for a while after this copy, and longer if the upload fails.
+-- A security rule saved there would be lost when the new Worker takes over, so refuse the save.
+CREATE TRIGGER workspace_admission_policy_moved BEFORE UPDATE ON workspace_admission_policy
+BEGIN
+  SELECT RAISE(ABORT, 'sign-in rules moved to settings');
+END;
+
+CREATE TRIGGER workspace_personal_access_token_policy_moved
+BEFORE UPDATE ON workspace_personal_access_token_policy
+BEGIN
+  SELECT RAISE(ABORT, 'API access policy moved to settings');
+END;

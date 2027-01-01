@@ -863,9 +863,10 @@ sign-in rules schema rejects unknown fields), so check rollback too.
 `workspace_personal_access_token_policy`, `model_preferences`, the three `integration*_settings`
 tables, `memory_preferences`, and `keyboard_shortcut_preferences` into `settings`. Migrations run
 before the Workers are uploaded, so the previous Worker keeps reading the old tables until the new
-one is live. A setting saved through the previous Worker after the copy is not carried over: save it
-again. This differs from upstream, whose version of the migration drops the tables. Drop them in a
-later migration, once no deployed code reads them.
+one is live. Changes to the sign-in rules and the API policy through the previous Worker fail after
+the copy. Any other setting saved through it after the copy is not carried over: save it again. This
+differs from upstream, whose version of the migration drops the tables. Drop them in a later
+migration, once no deployed code reads them.
 
 ### Rollback and Recovery
 
