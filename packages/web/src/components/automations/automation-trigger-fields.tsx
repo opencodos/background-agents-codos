@@ -37,7 +37,7 @@ import {
 import { ConditionBuilder } from "./condition-builder";
 import { conditionLabel } from "./condition-labels";
 import { CronPicker } from "./cron-picker";
-import { FieldDescription } from "./automation-form-field";
+import { FieldDescription, FieldRow } from "@/components/ui/field";
 import {
   AUTOMATIC_TRIGGER_OPTIONS,
   ON_DEMAND_TRIGGER,
@@ -238,13 +238,7 @@ export function AutomationTriggerConfigurationFields({
     <>
       {isSchedule && (
         <>
-          <div>
-            <label
-              htmlFor="automation-schedule-mode"
-              className="block text-sm font-medium text-foreground mb-1.5"
-            >
-              Schedule
-            </label>
+          <FieldRow label="Schedule" htmlFor="automation-schedule-mode">
             <Select
               value={value.scheduleMode}
               disabled={mode === "edit"}
@@ -258,15 +252,13 @@ export function AutomationTriggerConfigurationFields({
                 <SelectItem value="once">Run once</SelectItem>
               </SelectContent>
             </Select>
-          </div>
+          </FieldRow>
           {value.scheduleMode === "once" ? (
-            <div>
-              <label
-                htmlFor="automation-once-at"
-                className="block text-sm font-medium text-foreground mb-1.5"
-              >
-                Run at
-              </label>
+            <FieldRow
+              label="Run at"
+              htmlFor="automation-once-at"
+              description={`Runs once, in your local timezone (${Intl.DateTimeFormat().resolvedOptions().timeZone}).`}
+            >
               <Input
                 id="automation-once-at"
                 type="datetime-local"
@@ -274,12 +266,7 @@ export function AutomationTriggerConfigurationFields({
                 required
                 onChange={(event) => update({ scheduleOnceAt: event.target.value })}
               />
-              <FieldDescription>
-                Choose a future time in your local timezone (
-                {Intl.DateTimeFormat().resolvedOptions().timeZone}). This automation runs once.
-                Pause or delete it to cancel pending starts, including retries.
-              </FieldDescription>
-            </div>
+            </FieldRow>
           ) : (
             <>
               <fieldset>
@@ -289,19 +276,13 @@ export function AutomationTriggerConfigurationFields({
                   onChange={(scheduleCron) => update({ scheduleCron })}
                   timezone={value.scheduleTz}
                 />
-                <FieldDescription>
-                  How often this automation runs. Use a preset or a five-field cron expression
-                  (minute, hour, day of month, month, day of week).
-                </FieldDescription>
               </fieldset>
-              <div>
-                <label
-                  id="automation-timezone-label"
-                  htmlFor="automation-timezone"
-                  className="block text-sm font-medium text-foreground mb-1.5"
-                >
-                  Timezone
-                </label>
+              <FieldRow
+                label="Timezone"
+                labelId="automation-timezone-label"
+                htmlFor="automation-timezone"
+                description="The schedule is evaluated in this time zone."
+              >
                 <Combobox
                   id="automation-timezone"
                   labelId="automation-timezone-label"
@@ -323,18 +304,12 @@ export function AutomationTriggerConfigurationFields({
                   </span>
                   <ChevronDownIcon className="w-3 h-3 text-muted-foreground" />
                 </Combobox>
-                <FieldDescription>
-                  The schedule is evaluated in this time zone (for example, &quot;9:00&quot; is 9:00
-                  local time here).
-                </FieldDescription>
-              </div>
-              <div>
-                <label
-                  htmlFor="automation-max-concurrent-runs"
-                  className="block text-sm font-medium text-foreground mb-1.5"
-                >
-                  Concurrent runs
-                </label>
+              </FieldRow>
+              <FieldRow
+                label="Concurrent runs"
+                htmlFor="automation-max-concurrent-runs"
+                description="At the limit, new scheduled and manual runs don't start."
+              >
                 <Select
                   value={String(value.maxConcurrentRuns)}
                   onValueChange={(maxConcurrentRuns) =>
@@ -352,21 +327,14 @@ export function AutomationTriggerConfigurationFields({
                     ))}
                   </SelectContent>
                 </Select>
-                <FieldDescription>
-                  How many scheduled or manual runs of this automation may be in progress at once.
-                  At the limit, a scheduled run is skipped and Trigger Now is refused. Lowering it
-                  does not stop runs already in progress.
-                </FieldDescription>
-              </div>
+              </FieldRow>
             </>
           )}
-          <div>
-            <label
-              htmlFor="automation-max-retries"
-              className="block text-sm font-medium text-foreground mb-1.5"
-            >
-              Retries
-            </label>
+          <FieldRow
+            label="Retries"
+            htmlFor="automation-max-retries"
+            description="Retries scheduled runs that fail to start, waiting longer each time."
+          >
             <Select
               value={String(value.maxRetries)}
               onValueChange={(maxRetries) => update({ maxRetries: Number(maxRetries) })}
@@ -382,11 +350,7 @@ export function AutomationTriggerConfigurationFields({
                 ))}
               </SelectContent>
             </Select>
-            <FieldDescription>
-              When a scheduled run fails to start, try again after a short wait that doubles each
-              time. Manual runs, and runs that fail after they start, are not retried.
-            </FieldDescription>
-          </div>
+          </FieldRow>
         </>
       )}
 
@@ -414,20 +378,23 @@ export function AutomationTriggerConfigurationFields({
             </SelectContent>
           </Select>
           <FieldDescription>
-            Only events of this type on a selected repository can start a run for this automation.
+            Only this event type, on a selected repository, starts a run.
           </FieldDescription>
           {eventTypeError && <p className="mt-1 text-xs text-destructive">{eventTypeError}</p>}
         </div>
       )}
 
       {isGitHubCommand && (
-        <div>
-          <label
-            htmlFor="automation-github-command"
-            className="block text-sm font-medium text-foreground mb-1.5"
-          >
-            Command
-          </label>
+        <FieldRow
+          label="Command"
+          htmlFor="automation-github-command"
+          description="A comment line starting with this starts a run. Case sensitive."
+          messages={
+            githubCommandError && (
+              <p className="mt-1 text-xs text-destructive">{githubCommandError}</p>
+            )
+          }
+        >
           <Input
             id="automation-github-command"
             value={value.githubCommand ?? ""}
@@ -437,49 +404,32 @@ export function AutomationTriggerConfigurationFields({
             autoComplete="off"
             spellCheck={false}
           />
-          <FieldDescription>
-            A comment on a pull request or issue in a selected repository starts a run when a line
-            of it begins with this command, such as /custom-review. The first 500 characters of the
-            comment, including anything written after the command, are shown to the agent after your
-            instructions. Commands are case sensitive.
-          </FieldDescription>
-          {githubCommandError && (
-            <p className="mt-1 text-xs text-destructive">{githubCommandError}</p>
-          )}
-        </div>
+        </FieldRow>
       )}
 
       {value.type === "sentry" && mode === "create" && (
-        <div>
-          <label
-            htmlFor="sentry-client-secret"
-            className="block text-sm font-medium text-foreground mb-1.5"
-          >
-            Sentry Client Secret
-          </label>
+        <FieldRow
+          label="Sentry Client Secret"
+          htmlFor="sentry-client-secret"
+          description="From your Sentry Custom Integration settings. Stored encrypted."
+        >
           <Input
             id="sentry-client-secret"
             type="password"
             value={value.sentryClientSecret}
             onChange={(event) => update({ sentryClientSecret: event.target.value })}
-            placeholder="Paste your Sentry Custom Integration client secret"
+            placeholder="Paste client secret"
             required
           />
-          <p className="text-xs text-muted-foreground mt-1">
-            Found in your Sentry Custom Integration settings. This will be encrypted and stored
-            securely.
-          </p>
-        </div>
+        </FieldRow>
       )}
 
       {value.type === "github_event" && githubEventSupportsCommitStatus(value.eventType) && (
-        <div>
-          <label
-            htmlFor="automation-commit-status-context"
-            className="block text-sm font-medium text-foreground mb-1.5"
-          >
-            Commit status
-          </label>
+        <FieldRow
+          label="Commit status"
+          htmlFor="automation-commit-status-context"
+          description="Empty posts none. Needs the Commit statuses permission."
+        >
           <Input
             id="automation-commit-status-context"
             value={value.commitStatusContext}
@@ -487,12 +437,7 @@ export function AutomationTriggerConfigurationFields({
             placeholder="open-inspect"
             maxLength={MAX_AUTOMATION_COMMIT_STATUS_CONTEXT_LENGTH}
           />
-          <FieldDescription>
-            Post a commit status with this name on the pull request&apos;s head commit: pending
-            while the run is in progress, then success or failure. Branch protection can require it.
-            Leave empty to post none. Requires the GitHub App&apos;s Commit statuses permission.
-          </FieldDescription>
-        </div>
+        </FieldRow>
       )}
 
       {!isSchedule && TRIGGER_TYPE_TO_SOURCE[value.type] && (
@@ -508,10 +453,7 @@ export function AutomationTriggerConfigurationFields({
             eventType={value.eventType || undefined}
             excludedTypes={isGitHubCommand ? ["text_match"] : undefined}
           />
-          <FieldDescription>
-            Optional filters on incoming events. When you add conditions, every condition must pass
-            before a run starts.
-          </FieldDescription>
+          <FieldDescription>Every condition must pass before a run starts.</FieldDescription>
           {droppedConditions.length > 0 && (
             <FieldDescription>
               <span role="status">
@@ -541,8 +483,7 @@ export function AutomationTriggerConfigurationFields({
               Replace the run in progress
             </span>
             <span className="block text-xs text-muted-foreground">
-              When a new event arrives for the same pull request, issue or workflow run while a run
-              is in progress, stop that run and start a new one. Otherwise the new event is skipped.
+              Otherwise, new events for the same PR, issue or workflow are skipped.
             </span>
           </span>
           <Switch
@@ -561,9 +502,7 @@ export function AutomationTriggerConfigurationFields({
                 Trigger on bot messages
               </span>
               <span className="block text-xs text-muted-foreground">
-                Let messages posted by other bots and integrations start runs. Requires a Slack User
-                include condition listing the bot IDs (and any people) allowed to trigger it. This
-                app&apos;s own messages never trigger.
+                Needs a Slack User condition listing everyone allowed, bots included.
               </span>
             </span>
             <Switch
@@ -574,8 +513,7 @@ export function AutomationTriggerConfigurationFields({
           </label>
           {value.includeBotMessages && (
             <p className="mt-1 text-xs text-amber-600 dark:text-amber-400">
-              Bot messages are untrusted input and can start autonomous work. List only bots you
-              trust in the Slack User condition.
+              Bot messages are untrusted input. List only bots you trust.
             </p>
           )}
           {slackBotAllowListError && (

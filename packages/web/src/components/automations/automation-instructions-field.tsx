@@ -6,7 +6,7 @@ import {
   MAX_AUTOMATION_INSTRUCTIONS_LENGTH,
 } from "@open-inspect/shared/types/automations";
 import { Textarea } from "@/components/ui/textarea";
-import { FieldDescription } from "./automation-form-field";
+import { FieldDescription } from "@/components/ui/field";
 
 const INSTRUCTIONS_WARNING_THRESHOLD = Math.floor(MAX_AUTOMATION_INSTRUCTIONS_LENGTH * 0.9);
 
@@ -68,19 +68,19 @@ export function AutomationInstructionsField({
             <span id="instructions-hint">
               {eventDriven ? (
                 <>
-                  A summary of the triggering event is added after the prompt. Put{" "}
+                  Event details follow the prompt, unless you place{" "}
                   <code className="rounded-sm bg-muted px-1 font-mono">
                     {AUTOMATION_CONTEXT_VARIABLE}
-                  </code>{" "}
-                  where you want it instead.
+                  </code>
+                  .
                 </>
               ) : (
                 <>
-                  Use{" "}
+                  These runs have no event, so{" "}
                   <code className="rounded-sm bg-muted px-1 font-mono">
                     {AUTOMATION_CONTEXT_VARIABLE}
                   </code>{" "}
-                  to place event details in the prompt; runs started without an event leave it out.
+                  is removed.
                 </>
               )}
             </span>
